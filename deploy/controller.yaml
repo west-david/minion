@@ -8,9 +8,13 @@ spec:
   selector:
     app: minion-controller
   ports:
-  - name: http
-    port: 8080
-    targetPort: 8080
+  # The actor listener only. The operator listener on 8080 carries the CLI and
+  # UI API with no application-layer authentication, and an ATE egress rule
+  # matches host and port rather than path, so it must not be reachable from a
+  # pod: `minion ui` port-forwards the deployment instead.
+  - name: actors
+    port: 8081
+    targetPort: 8081
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -68,9 +72,9 @@ spec:
         - name: MINION_ROUTER_CA
           value: /var/run/router-client/router-ca.pem
         - name: MINION_CONTROL_URL
-          value: http://minion-controller.minion-system.svc.cluster.local:8080
+          value: http://minion-controller.minion-system.svc.cluster.local:8081
         - name: MINION_CONTROL_HOST
-          value: minion-controller.minion-system.svc.cluster.local:8080
+          value: minion-controller.minion-system.svc.cluster.local:8081
         - name: MINION_CONTROL_AUDIENCE
           value: https://minion.local/control
         - name: MINION_IDP_ISSUER
@@ -94,8 +98,10 @@ spec:
         - name: HOME
           value: /var/lib/minion
         ports:
-        - name: http
+        - name: operator
           containerPort: 8080
+        - name: actors
+          containerPort: 8081
         readinessProbe:
           httpGet:
             path: /healthz

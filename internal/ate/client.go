@@ -5,8 +5,10 @@ package ate
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -20,6 +22,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // Errors the controller reacts to.
@@ -51,7 +54,7 @@ type Config struct {
 	CAPath           string // servicedns ClusterTrustBundle projected by the pod
 	TokenPath        string // projected ServiceAccount token, audience api.ate-system.svc
 	Atespace         string
-	ControlURL       string // http://minion-controller...:8080 as the actor reaches it
+	ControlURL       string // http://minion-controller...:8081 as the actor reaches it
 	ControlHost      string // host[:port] for the actor egress policy rule
 	ControlAudience  string
 	ActorImage       string // pinned by digest
@@ -165,28 +168,27 @@ func (c *Client) ref(agentID string) *ateapi.ObjectRef {
 	return &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: agentID}
 }
 
-// TemplateName is derived from the pinned image digest so a new image always
-// gets a new template.
-func (c *Client) TemplateName() string {
-	digest := c.cfg.ActorImage
-	if i := strings.LastIndex(digest, "@sha256:"); i >= 0 {
-		digest = digest[i+len("@sha256:"):]
-	} else if i := strings.LastIndex(digest, ":"); i >= 0 {
-		digest = digest[i+1:]
+// TemplateName is the digest of the whole actor template. A template is
+// immutable, so every field that shapes it — image, size, control URL,
+// audience, model endpoint and credential, worker selector, git identity,
+// mounts, snapshot config — has to move the name. A digest of only the image
+// and size would silently keep the old template after any other change.
+func (c *Client) TemplateName() (string, error) {
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(c.template(""))
+	if err != nil {
+		return "", fmt.Errorf("ate: marshal actor template: %w", err)
 	}
-	if len(digest) > 12 {
-		digest = digest[:12]
-	}
-	// Actor size is baked into an immutable template, so it is part of the
-	// name: a resize creates a new template instead of silently keeping the
-	// old one.
-	return fmt.Sprintf("minion-omp-%s-%dm-%dgi", digest, c.cfg.CPUMillicores, c.cfg.MemoryBytes>>30)
+	sum := sha256.Sum256(raw)
+	return "minion-omp-" + hex.EncodeToString(sum[:])[:12], nil
 }
 
 // EnsureTemplate creates the shared actor template when absent and reports
 // ErrTemplateNotReady until its golden tag exists.
 func (c *Client) EnsureTemplate(ctx context.Context) (string, error) {
-	name := c.TemplateName()
+	name, err := c.TemplateName()
+	if err != nil {
+		return "", err
+	}
 	tpl, err := c.api.GetActorTemplate(ctx, &ateapi.GetActorTemplateRequest{
 		ActorTemplate: &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: name},
 	})
@@ -303,9 +305,13 @@ func (c *Client) template(name string) *ateapi.ActorTemplate {
 // CreateAgent creates the actor suspended, installs its singleton egress
 // policy, then resumes it. It returns the actor UID the API assigned.
 func (c *Client) CreateAgent(ctx context.Context, agentID string) (string, error) {
+	name, err := c.TemplateName()
+	if err != nil {
+		return "", err
+	}
 	actor, err := c.api.CreateActor(ctx, &ateapi.CreateActorRequest{Actor: &ateapi.Actor{
 		Metadata:      &ateapi.ResourceMetadata{Atespace: c.cfg.Atespace, Name: agentID},
-		ActorTemplate: &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: c.TemplateName()},
+		ActorTemplate: &ateapi.ObjectRef{Atespace: c.cfg.Atespace, Name: name},
 	}})
 	if err != nil && status.Code(err) != codes.AlreadyExists {
 		return "", fmt.Errorf("ate: create actor %s: %w", agentID, err)

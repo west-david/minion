@@ -21,6 +21,17 @@ const (
 	DefaultRegistryPoll = 60 * time.Second
 )
 
+// Operation budgets. Each ATE call gets the deadline its own contract implies:
+// a wakeup probe alone may run for 120 seconds before the actor answers, run
+// initialization allows 15 minutes after that, and a synchronous snapshot is
+// allowed 30 minutes because it has to land on durable storage.
+const (
+	startBudget   = 20 * time.Minute
+	resumeBudget  = 150 * time.Second
+	stateBudget   = 15 * time.Second
+	suspendBudget = 35 * time.Minute
+)
+
 // Run is the reconciler: the only writer of ATE lifecycle and prompt
 // scheduling.
 func (s *Service) Run(ctx context.Context) error {
@@ -86,6 +97,11 @@ func (s *Service) reconcileAll(ctx context.Context) {
 					continue
 				}
 				if a.Phase == domain.AgentRunning {
+					if evicted, err := s.suspendForEviction(ctx, in, a); err != nil {
+						s.logf("eviction %s: %v", a.ID, err)
+					} else if evicted {
+						continue
+					}
 					s.maybeSuspend(ctx, in, a)
 				}
 			}
@@ -187,19 +203,27 @@ func (s *Service) limitBreach(in domain.Intent) string {
 	return ""
 }
 
-// reconcileAgent bounds every ATE and actor call so one unresponsive peer
-// cannot stall the whole reconcile loop.
+// reconcileAgent drives one agent's lifecycle. Each ATE call carries its own
+// budget, because a wakeup probe, a run initialization and a synchronous
+// snapshot have different contracts; a single tick-sized deadline would cancel
+// the ones that are legitimately slow.
 func (s *Service) reconcileAgent(ctx context.Context, in domain.Intent, a domain.Agent) {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 	switch a.Phase {
 	case domain.AgentPending, domain.AgentResuming:
-		if err := s.startAgent(ctx, in, a); err != nil {
+		startCtx, cancel := context.WithTimeout(ctx, startBudget)
+		err := s.startAgent(startCtx, in, a)
+		cancel()
+		if err != nil {
 			s.logf("start %s: %v", a.ID, err)
 			return
 		}
 		a, _ = s.cfg.Store.GetAgent(ctx, a.ID)
 	case domain.AgentRunning:
+		if evicted, err := s.suspendForEviction(ctx, in, a); err != nil {
+			s.logf("eviction %s: %v", a.ID, err)
+		} else if evicted {
+			return
+		}
 		if err := s.syncActorState(ctx, in, a); err != nil {
 			s.logf("state %s: %v", a.ID, err)
 		}
@@ -223,7 +247,11 @@ func (s *Service) reconcileAgent(ctx context.Context, in domain.Intent, a domain
 			s.logf("prompts after resume %s: %v", a.ID, err)
 		}
 	case domain.AgentCrashed:
-		s.handleCrash(ctx, in, a)
+		// The stored phase says crashed; the platform has the last word on
+		// whether a revert already landed.
+		if err := s.syncActorState(ctx, in, a); err != nil {
+			s.logf("crash %s: %v", a.ID, err)
+		}
 	}
 }
 
@@ -314,6 +342,9 @@ func (s *Service) startAgent(ctx context.Context, in domain.Intent, a domain.Age
 	if code/100 != 2 {
 		return fmt.Errorf("actor run init: %s: %s", http.StatusText(code), truncate(string(body), 512))
 	}
+	if err := s.clearEviction(ctx, a.ID); err != nil {
+		return err
+	}
 	if err := s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentRunning); err != nil {
 		return err
 	}
@@ -393,14 +424,28 @@ func (s *Service) buildRunSpec(ctx context.Context, in domain.Intent, a domain.A
 		spec.Repo = s.cfg.RegistryRepo
 		spec.BaseBranch = s.cfg.RegistryBranch
 	}
+	// A resume after a crash names the crash, so the actor reconciles and
+	// queues one continuation prompt per crash instead of one per retry.
+	if a.Phase == domain.AgentResuming && a.ActorUID != "" {
+		crashes, err := s.countEvents(ctx, in.ID, a.ID, "actor_crashed")
+		if err != nil {
+			return domain.RunSpec{}, err
+		}
+		if crashes > 0 {
+			spec.RecoveryID = fmt.Sprintf("crash-%d", crashes)
+		}
+	}
 	return spec, nil
 }
 
 // deliverPrompts hands queued prompts to the actor. The request id is the
-// dedupe key on both sides.
+// dedupe key on both sides, and each prompt is marked sent only once its own
+// delivery was accepted.
 func (s *Service) deliverPrompts(ctx context.Context, agentID string, pending []store.Prompt) error {
+	deliverCtx, cancel := context.WithTimeout(ctx, resumeBudget)
+	defer cancel()
 	for _, p := range pending {
-		code, body, err := s.actorPost(ctx, agentID, "/actor/v1/prompts", map[string]string{
+		code, body, err := s.actorPost(deliverCtx, agentID, "/actor/v1/prompts", map[string]string{
 			"request_id": p.RequestID,
 			"message":    p.Message,
 		})
@@ -410,25 +455,38 @@ func (s *Service) deliverPrompts(ctx context.Context, agentID string, pending []
 		if code/100 != 2 {
 			return fmt.Errorf("prompt %s: %s: %s", p.RequestID, http.StatusText(code), truncate(string(body), 256))
 		}
+		if err := s.cfg.Store.MarkPromptSent(ctx, agentID, p.RequestID); err != nil {
+			return err
+		}
 	}
-	return s.cfg.Store.MarkPromptsSent(ctx, agentID)
+	return nil
 }
 
-// syncActorState mirrors heartbeats into the read model and detects crashes.
+// syncActorState mirrors heartbeats into the read model and reconciles the
+// stored phase against what the platform reports.
 func (s *Service) syncActorState(ctx context.Context, in domain.Intent, a domain.Agent) error {
-	state, err := s.cfg.Runtime.State(ctx, a.ID)
+	stateCtx, cancel := context.WithTimeout(ctx, stateBudget)
+	state, err := s.cfg.Runtime.State(stateCtx, a.ID)
+	cancel()
 	if err != nil {
 		return err
 	}
 	switch state {
 	case ate.StateCrashed:
-		if err := s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentCrashed); err != nil {
-			return err
+		if a.Phase != domain.AgentCrashed {
+			if err := s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentCrashed); err != nil {
+				return err
+			}
+			a.Phase = domain.AgentCrashed
 		}
 		return s.handleCrash(ctx, in, a)
 	case ate.StateSuspended:
-		// The platform suspended the actor (idle checkpoint); treat it as our
-		// own suspend so the read model matches reality.
+		if a.Phase == domain.AgentCrashed {
+			// The platform accepted the revert but the controller failed before
+			// its own writes. Finish them here, or the agent stays stranded in
+			// a crash the platform has already resolved.
+			return s.completeRevert(ctx, in, a)
+		}
 		if a.Phase != domain.AgentSuspended {
 			return s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentSuspended)
 		}
@@ -436,23 +494,65 @@ func (s *Service) syncActorState(ctx context.Context, in domain.Intent, a domain
 	return nil
 }
 
+// handleCrash reverts a crashed actor once per crash. The event log is the
+// bookkeeping: a crash recorded without its revert event means the revert was
+// attempted and did not land, so it is retried rather than counted as a second
+// crash.
 func (s *Service) handleCrash(ctx context.Context, in domain.Intent, a domain.Agent) error {
 	crashes, err := s.countEvents(ctx, in.ID, a.ID, "actor_crashed")
 	if err != nil {
 		return err
 	}
-	if crashes == 0 {
+	reverts, err := s.countEvents(ctx, in.ID, a.ID, "actor_reverted")
+	if err != nil {
+		return err
+	}
+	switch {
+	case crashes == 0:
 		if err := s.event(ctx, in.ID, a.ID, "actor_crashed", domain.SourceAttested, nil); err != nil {
 			return err
 		}
-		if err := s.cfg.Runtime.Revert(ctx, a.ID); err != nil {
-			return err
-		}
-		if err := s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentResuming); err != nil {
-			return err
-		}
-		return s.event(ctx, in.ID, a.ID, "actor_reverted", domain.SourceAttested, nil)
+	case crashes == reverts:
+		// Every recorded crash was reverted and the actor crashed again: a
+		// second revert would repeat a failure the platform already reported.
+		return s.openCrashIntervention(ctx, in, a)
 	}
+	// One revert has not been recorded for the newest crash. A failure here
+	// leaves the counts unequal, so the next tick retries this same revert.
+	revertCtx, cancel := context.WithTimeout(ctx, stateBudget)
+	err = s.cfg.Runtime.Revert(revertCtx, a.ID)
+	cancel()
+	if err != nil {
+		return err
+	}
+	return s.completeRevert(ctx, in, a)
+}
+
+// completeRevert records a revert the platform has performed: the prompts in
+// flight are queued again, the revert is logged once, and the agent returns to
+// resuming so the next tick rebinds its run.
+func (s *Service) completeRevert(ctx context.Context, in domain.Intent, a domain.Agent) error {
+	// The revert rolled the actor back past whatever it had in flight, so every
+	// prompt the controller counted as delivered is queued again.
+	requeued, err := s.cfg.Store.RequeueInFlightPrompts(ctx, a.ID)
+	if err != nil {
+		return err
+	}
+	if len(requeued) > 0 {
+		if err := s.event(ctx, in.ID, a.ID, "prompts_requeued", domain.SourceSystem, map[string]any{
+			"request_ids": requeued,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := s.event(ctx, in.ID, a.ID, "actor_reverted", domain.SourceAttested, nil); err != nil {
+		return err
+	}
+	return s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentResuming)
+}
+
+// openCrashIntervention hands a repeatedly crashing actor to a human.
+func (s *Service) openCrashIntervention(ctx context.Context, in domain.Intent, a domain.Agent) error {
 	open, err := s.cfg.Store.Interventions(ctx, in.ID)
 	if err != nil {
 		return err
@@ -492,6 +592,36 @@ func (s *Service) countEvents(ctx context.Context, intentID, agentID, typ string
 	return n, nil
 }
 
+// suspendForEviction checkpoints an actor ATE is evicting. ATE signals only the
+// actor's main process, which keeps serving and reports the request, so the
+// controller is the one that suspends: the snapshot is captured while whatever
+// turn was in flight is still running. It reports whether it suspended.
+func (s *Service) suspendForEviction(ctx context.Context, in domain.Intent, a domain.Agent) (bool, error) {
+	snap, err := s.actorState(ctx, a.ID)
+	if err != nil {
+		return false, err
+	}
+	if !snap.EvictionRequested {
+		return false, nil
+	}
+	if snap.SessionID != "" && snap.SessionID != a.OMPSessionID {
+		_ = s.cfg.Store.SetAgentActor(ctx, a.ID, a.ActorUID, snap.SessionID)
+	}
+	suspendCtx, cancel := context.WithTimeout(ctx, suspendBudget)
+	err = s.cfg.Runtime.Suspend(suspendCtx, a.ID)
+	cancel()
+	if err != nil {
+		return false, err
+	}
+	if err := s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentSuspended); err != nil {
+		return false, err
+	}
+	_ = s.cfg.Store.SetAgentActivity(ctx, a.ID, domain.ActivityOffline)
+	return true, s.event(ctx, in.ID, a.ID, "agent_suspended", domain.SourceSystem, map[string]any{
+		"session_id": snap.SessionID, "reason": "eviction",
+	})
+}
+
 // maybeSuspend checkpoints an idle actor. The actor's own snapshot is the
 // authority: anything live keeps it running.
 func (s *Service) maybeSuspend(ctx context.Context, in domain.Intent, a domain.Agent) {
@@ -508,7 +638,7 @@ func (s *Service) maybeSuspend(ctx context.Context, in domain.Intent, a domain.A
 	if snap.SessionID != "" && snap.SessionID != a.OMPSessionID {
 		_ = s.cfg.Store.SetAgentActor(ctx, a.ID, a.ActorUID, snap.SessionID)
 	}
-	if err := s.cfg.Runtime.Suspend(ctx, a.ID); err != nil {
+	if err := s.suspendRuntime(ctx, a.ID); err != nil {
 		s.logf("suspend %s: %v", a.ID, err)
 		return
 	}

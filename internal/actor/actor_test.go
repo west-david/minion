@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,18 +29,28 @@ import (
 
 // fakeControl is the actor's controller, in memory.
 type fakeControl struct {
-	mu         sync.Mutex
-	workspace  []byte
-	role       []byte
-	events     []domain.Event
-	failPush   bool
-	actions    map[string]ActionState
-	tools      []string
-	heartbeats []Heartbeat
-	artifacts  map[string][]byte
+	mu           sync.Mutex
+	workspace    []byte
+	role         []byte
+	events       []domain.Event
+	failPush     bool
+	actions      map[string]ActionState
+	tools        []string
+	heartbeats   []Heartbeat
+	artifacts    map[string][]byte
+	recoveries   int
+	recoverErr   error
+	workspaceErr error
 }
 
 func (f *fakeControl) Workspace(context.Context, string) ([]byte, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.workspaceErr != nil {
+		err := f.workspaceErr
+		f.workspaceErr = nil
+		return nil, "", err
+	}
 	return f.workspace, shaHex(f.workspace), nil
 }
 
@@ -106,6 +117,13 @@ func (f *fakeControl) Artifact(_ context.Context, id string, _ int64) ([]byte, e
 	return f.artifacts[id], nil
 }
 
+func (f *fakeControl) Recover(_ context.Context, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recoveries++
+	return f.recoverErr
+}
+
 func (f *fakeControl) toolCalls() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -122,6 +140,9 @@ type scriptedOMP struct {
 	state    []map[string]any
 	tools    []string
 	serverIn <-chan struct{}
+	// gate holds an in-flight prompt response open, so a test can send a
+	// second request while the first turn is still running.
+	gate chan struct{}
 }
 
 func (s *scriptedOMP) promptsSeen() []string {
@@ -225,7 +246,11 @@ func (s *scriptedOMP) serve(r *bufio.Reader, w io.WriteCloser) {
 		case "prompt":
 			s.mu.Lock()
 			s.prompts = append(s.prompts, frame.Message)
+			gate := s.gate
 			s.mu.Unlock()
+			if gate != nil {
+				<-gate
+			}
 			writeFrame(w, map[string]any{"type": "response", "id": frame.ID, "command": "prompt",
 				"success": true, "data": map[string]any{"agentInvoked": true}})
 			writeFrame(w, map[string]any{"type": "prompt_result", "id": frame.ID,
@@ -287,6 +312,14 @@ func newActorHarness(t *testing.T, root string, control *fakeControl, omp *scrip
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A harness drives initRun directly, so it owns the lifecycle context the
+	// prompt loop runs on: cancelling it at cleanup stops the loop instead of
+	// leaving it scanning a deleted directory.
+	lifecycle, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	sup.mu.Lock()
+	sup.lifecycleCtx = lifecycle
+	sup.mu.Unlock()
 	return &actorHarness{root: root, control: control, omp: omp, sup: sup, spec: spec}
 }
 
@@ -561,6 +594,303 @@ func TestIdentityIsReReadOnRunInit(t *testing.T) {
 	defer h.sup.closeOMP()
 	if got := h.sup.Identity(); got.Name != "ag-real" || got.UID != "uid-real" {
 		t.Fatalf("identity = %+v, want the projected actor", got)
+	}
+}
+
+// A setup that failed part way through is not a run. A retried /runs has to
+// finish the setup, because the controller marks the agent running on its
+// success.
+func TestRetriedRunInitializationCompletesTheSetup(t *testing.T) {
+	ws, role := fixtureBundles(t)
+	control := &fakeControl{
+		workspace: ws, role: role, actions: map[string]ActionState{},
+		workspaceErr: errors.New("controller unavailable"),
+	}
+	omp := &scriptedOMP{session: "sess-1"}
+	h := newActorHarness(t, t.TempDir(), control, omp, domain.RunSpec{
+		IntentID: "in-1", AgentID: "ag-test", Role: domain.RoleCoder, Depth: 1,
+		Objective: "implement greet", Acceptance: []string{"go test ./... passes"},
+		Repo: "fixture/repo", BaseBranch: "main", Branch: "minion/x/ag-test",
+		MaxCostUSD: 10, MaxTimeSeconds: 600,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := h.sup.initRun(ctx, h.spec); err == nil {
+		t.Fatal("the first initialization reported success after a failed setup")
+	}
+	if err := h.sup.initRun(ctx, h.spec); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	defer h.sup.closeOMP()
+	h.sup.mu.Lock()
+	ready, session := h.sup.runReady, h.sup.sessionID
+	h.sup.mu.Unlock()
+	if !ready || session == "" {
+		t.Fatalf("retry reported success with ready=%v session=%q", ready, session)
+	}
+	waitFor(t, "the initial prompt", func() bool { return len(omp.promptsSeen()) == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if got := len(omp.promptsSeen()); got != 1 {
+		t.Fatalf("prompts = %d, want exactly one initial prompt", got)
+	}
+	if !strings.Contains(omp.promptsSeen()[0], "implement greet") {
+		t.Fatalf("initial prompt missing objective: %q", omp.promptsSeen()[0])
+	}
+}
+
+// A restored run is already ready: a /runs retry naming a crash reconciles once
+// for that crash and never queues a second continuation prompt.
+func TestCrashRecoveryIsIdempotentPerCrashId(t *testing.T) {
+	ws, role := fixtureBundles(t)
+	control := &fakeControl{workspace: ws, role: role, actions: map[string]ActionState{}}
+	omp := &scriptedOMP{session: "sess-1"}
+	h := newActorHarness(t, t.TempDir(), control, omp, domain.RunSpec{
+		IntentID: "in-1", AgentID: "ag-test", Role: domain.RoleCoder, Depth: 1,
+		Objective: "implement greet", Acceptance: []string{"go test ./... passes"},
+		Repo: "fixture/repo", BaseBranch: "main", Branch: "minion/x/ag-test",
+		MaxCostUSD: 10, MaxTimeSeconds: 600,
+	})
+	h.init(t)
+	defer h.sup.closeOMP()
+	waitFor(t, "the initial prompt", func() bool { return len(omp.promptsSeen()) == 1 })
+
+	crash := h.spec
+	crash.RecoveryID = "crash-1"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for range 2 {
+		if err := h.sup.initRun(ctx, crash); err != nil {
+			t.Fatalf("recovery: %v", err)
+		}
+	}
+	waitFor(t, "the continuation prompt", func() bool { return len(omp.promptsSeen()) == 2 })
+	time.Sleep(100 * time.Millisecond)
+	if got := len(omp.promptsSeen()); got != 2 {
+		t.Fatalf("prompts = %d, want one initial and one continuation", got)
+	}
+	if !strings.Contains(omp.promptsSeen()[1], "restarted") {
+		t.Fatalf("the continuation prompt does not describe a restart: %q", omp.promptsSeen()[1])
+	}
+	// A later crash is a new request, not a replay of the first.
+	second := h.spec
+	second.RecoveryID = "crash-2"
+	if err := h.sup.initRun(ctx, second); err != nil {
+		t.Fatalf("second crash recovery: %v", err)
+	}
+	waitFor(t, "the second continuation prompt", func() bool { return len(omp.promptsSeen()) == 3 })
+}
+
+// A cold boot asks the controller to requeue what it believed was delivered,
+// before the actor reports itself ready.
+func TestColdRecoveryRequeuesControllerPrompts(t *testing.T) {
+	root := t.TempDir()
+	ws, role := fixtureBundles(t)
+	control := &fakeControl{workspace: ws, role: role, actions: map[string]ActionState{}}
+	omp := &scriptedOMP{session: "sess-1"}
+	spec := domain.RunSpec{
+		IntentID: "in-1", AgentID: "ag-test", Role: domain.RoleCoder, Depth: 1,
+		Objective: "implement greet", Acceptance: []string{"go test ./... passes"},
+		Repo: "fixture/repo", BaseBranch: "main", Branch: "minion/x/ag-test",
+		MaxCostUSD: 10, MaxTimeSeconds: 600,
+	}
+	h := newActorHarness(t, root, control, omp, spec)
+	h.init(t)
+	waitFor(t, "the initial prompt", func() bool { return len(omp.promptsSeen()) == 1 })
+	h.sup.closeOMP()
+
+	omp2 := &scriptedOMP{session: "sess-1", resumed: true}
+	h2 := newActorHarness(t, root, control, omp2, spec)
+	h2.init(t)
+	defer h2.sup.closeOMP()
+	control.mu.Lock()
+	recoveries := control.recoveries
+	control.mu.Unlock()
+	if recoveries != 1 {
+		t.Fatalf("recoveries = %d, want one after a cold boot", recoveries)
+	}
+	waitFor(t, "the queue to drain", func() bool { return h2.sup.inboxPending() == 0 })
+	continuations := 0
+	for _, prompt := range omp2.promptsSeen() {
+		if strings.Contains(prompt, "restarted") {
+			continuations++
+		}
+	}
+	if continuations != 1 {
+		t.Fatalf("continuation prompts = %d, want one: %q", continuations, omp2.promptsSeen())
+	}
+}
+
+// The inbox is the queue, so more prompts than any in-memory buffer holds are
+// all delivered, in order, exactly once.
+func TestQueueAdmitsMorePromptsThanAnyBufferHolds(t *testing.T) {
+	ws, role := fixtureBundles(t)
+	control := &fakeControl{workspace: ws, role: role, actions: map[string]ActionState{}}
+	omp := &scriptedOMP{session: "sess-1"}
+	h := newActorHarness(t, t.TempDir(), control, omp, domain.RunSpec{
+		IntentID: "in-1", AgentID: "ag-test", Role: domain.RoleCoder, Depth: 1,
+		Objective: "implement greet", Acceptance: []string{"go test ./... passes"},
+		Repo: "fixture/repo", BaseBranch: "main", Branch: "minion/x/ag-test",
+		MaxCostUSD: 10, MaxTimeSeconds: 600,
+	})
+	h.init(t)
+	defer h.sup.closeOMP()
+	waitFor(t, "the initial prompt", func() bool { return len(omp.promptsSeen()) == 1 })
+
+	const extra = 100
+	for i := range extra {
+		if err := h.sup.enqueuePrompt(promptRequest{
+			ID: fmt.Sprintf("msg-%03d", i), Message: fmt.Sprintf("message %d", i),
+		}); err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+	}
+	waitFor(t, "every queued prompt", func() bool { return len(omp.promptsSeen()) == extra+1 })
+	time.Sleep(200 * time.Millisecond)
+	seen := omp.promptsSeen()
+	if len(seen) != extra+1 {
+		t.Fatalf("prompts = %d, want %d", len(seen), extra+1)
+	}
+	for i := range extra {
+		if got, want := seen[i+1], fmt.Sprintf("message %d", i); got != want {
+			t.Fatalf("prompt %d = %q, want %q", i, got, want)
+		}
+	}
+	if got := h.sup.inboxPending(); got != 0 {
+		t.Fatalf("inbox pending = %d, want every request completed", got)
+	}
+}
+
+// A retried request that arrives while its turn is still running is the same
+// request: the model sees it once.
+func TestRetriedRequestWhileTheTurnRunsDoesNotRepeatTheTurn(t *testing.T) {
+	ws, role := fixtureBundles(t)
+	control := &fakeControl{workspace: ws, role: role, actions: map[string]ActionState{}}
+	omp := &scriptedOMP{session: "sess-1"}
+	h := newActorHarness(t, t.TempDir(), control, omp, domain.RunSpec{
+		IntentID: "in-1", AgentID: "ag-test", Role: domain.RoleCoder, Depth: 1,
+		Objective: "implement greet", Acceptance: []string{"go test ./... passes"},
+		Repo: "fixture/repo", BaseBranch: "main", Branch: "minion/x/ag-test",
+		MaxCostUSD: 10, MaxTimeSeconds: 600,
+	})
+	h.init(t)
+	defer h.sup.closeOMP()
+	waitFor(t, "the initial prompt", func() bool { return len(omp.promptsSeen()) == 1 })
+
+	gate := make(chan struct{})
+	omp.mu.Lock()
+	omp.gate = gate
+	omp.mu.Unlock()
+	server := httptest.NewServer(h.sup.Handler())
+	defer server.Close()
+	post := func() {
+		t.Helper()
+		body := `{"request_id":"req-live","message":"keep going"}`
+		resp, err := http.Post(server.URL+"/actor/v1/prompts", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("prompt = %d, want 202", resp.StatusCode)
+		}
+	}
+	post()
+	waitFor(t, "the gated turn", func() bool { return len(omp.promptsSeen()) == 2 })
+	post() // the controller retries while the first turn is still open
+	close(gate)
+	waitFor(t, "the completed turn", func() bool { return h.sup.inboxPending() == 0 })
+	time.Sleep(200 * time.Millisecond)
+	if got := len(omp.promptsSeen()); got != 2 {
+		t.Fatalf("prompts = %d, want the retried request delivered once", got)
+	}
+}
+
+// Settlement is read from OMP, never assumed: an unreadable or missing client
+// is not evidence that the actor is idle, and a live turn is never suspendable.
+func TestSettlementIsNotAssumedWhenOMPCannotBeAsked(t *testing.T) {
+	ws, role := fixtureBundles(t)
+	control := &fakeControl{workspace: ws, role: role, actions: map[string]ActionState{}}
+	omp := &scriptedOMP{session: "sess-1"}
+	h := newActorHarness(t, t.TempDir(), control, omp, domain.RunSpec{
+		IntentID: "in-1", AgentID: "ag-test", Role: domain.RoleCoder, Depth: 1,
+		Objective: "implement greet", Acceptance: []string{"go test ./... passes"},
+		Repo: "fixture/repo", BaseBranch: "main", Branch: "minion/x/ag-test",
+		MaxCostUSD: 10, MaxTimeSeconds: 600,
+	})
+	h.init(t)
+	defer h.sup.closeOMP()
+	waitFor(t, "the initial prompt", func() bool { return len(omp.promptsSeen()) == 1 })
+	waitFor(t, "the settled turn", func() bool { return h.sup.inboxPending() == 0 })
+
+	// A live turn is not an idle actor, whatever OMP says about settlement.
+	h.sup.setActivity(domain.ActivityThinking)
+	if snap := h.sup.snapshot(context.Background()); snap.Suspendable {
+		t.Fatalf("a thinking actor reported suspendable: %+v", snap)
+	}
+	h.sup.setActivity(domain.ActivityCompleted)
+	// With no client there is nothing to ask, so the actor is not settled.
+	h.sup.closeOMP()
+	snap := h.sup.snapshot(context.Background())
+	if snap.Settled {
+		t.Fatal("a supervisor without an OMP client reported settled")
+	}
+	if snap.Suspendable {
+		t.Fatalf("a supervisor without an OMP client reported suspendable: %+v", snap)
+	}
+}
+
+// The controller clears an eviction bit the snapshot restored, so a resumed
+// actor is not suspended again by its own restored state.
+func TestClearingAnEvictionLeavesTheActorServable(t *testing.T) {
+	ws, role := fixtureBundles(t)
+	control := &fakeControl{workspace: ws, role: role, actions: map[string]ActionState{}}
+	omp := &scriptedOMP{session: "sess-1"}
+	h := newActorHarness(t, t.TempDir(), control, omp, domain.RunSpec{
+		IntentID: "in-1", AgentID: "ag-test", Role: domain.RoleCoder, Depth: 1,
+		Objective: "implement greet", Acceptance: []string{"go test ./... passes"},
+		Repo: "fixture/repo", BaseBranch: "main", Branch: "minion/x/ag-test",
+		MaxCostUSD: 10, MaxTimeSeconds: 600,
+	})
+	h.init(t)
+	defer h.sup.closeOMP()
+	server := httptest.NewServer(h.sup.Handler())
+	defer server.Close()
+
+	state := func() Snapshot {
+		t.Helper()
+		resp, err := server.Client().Get(server.URL + "/actor/v1/state")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var snap Snapshot
+		if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+			t.Fatal(err)
+		}
+		return snap
+	}
+	if state().EvictionRequested {
+		t.Fatal("a fresh actor reports an eviction request")
+	}
+	h.sup.RequestEviction()
+	if !state().EvictionRequested {
+		t.Fatal("the state does not report the eviction request")
+	}
+	if resp, err := server.Client().Get(server.URL + "/healthz"); err != nil {
+		t.Fatalf("the supervisor stopped serving after an eviction request: %v", err)
+	} else {
+		resp.Body.Close()
+	}
+	resp, err := server.Client().Post(server.URL+"/actor/v1/eviction/clear", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("clear = %d, want 200", resp.StatusCode)
+	}
+	if state().EvictionRequested {
+		t.Fatal("the eviction request survived the clear")
 	}
 }
 

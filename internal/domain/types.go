@@ -217,6 +217,10 @@ type RunSpec struct {
 	ExpectedHeadSHA *string  `json:"expected_head_sha"`
 	MaxCostUSD      float64  `json:"max_cost_usd"`
 	MaxTimeSeconds  int64    `json:"max_time_seconds"`
+	// RecoveryID names the crash this run resumes from. The actor reconciles
+	// host calls and queues one continuation prompt per crash id, so a retried
+	// initialization cannot queue a second one. Empty for a first start.
+	RecoveryID string `json:"recovery_id,omitempty"`
 }
 
 // Event is one durable record in the intent log.

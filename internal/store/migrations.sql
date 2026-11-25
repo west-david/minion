@@ -75,7 +75,9 @@ CREATE TABLE IF NOT EXISTS artifacts (
 
 CREATE INDEX IF NOT EXISTS artifacts_by_intent ON artifacts(intent_id);
 
--- Prompt delivery is at-least-once over the wire, exactly-once here.
+-- Prompt delivery is at-least-once over the wire, exactly-once here. done_at
+-- is the actor's completion evidence: a sent row whose request never finished
+-- is requeued after a revert, so a lost turn is repeated rather than dropped.
 CREATE TABLE IF NOT EXISTS prompts (
     agent_id   TEXT NOT NULL REFERENCES agents(id),
     request_id TEXT NOT NULL,
@@ -83,6 +85,7 @@ CREATE TABLE IF NOT EXISTS prompts (
     status     TEXT NOT NULL,
     created_at TEXT NOT NULL,
     sent_at    TEXT,
+    done_at    TEXT,
     PRIMARY KEY (agent_id, request_id)
 );
 

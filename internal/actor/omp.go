@@ -240,11 +240,14 @@ func (s *Supervisor) recordFrame(frame omprpc.RpcServerFrame) {
 	typ := "omp." + typeName(value)
 	switch v := value.(type) {
 	case omprpc.AgentStartEvent:
+		// A turn just started, so nothing about settlement carries over.
+		s.setSettled(false)
 		s.setActivity(domain.ActivityThinking)
 	case omprpc.ToolExecutionStartEvent:
 		s.mu.Lock()
 		s.activeTools++
 		s.mu.Unlock()
+		s.setSettled(false)
 		s.setActivity(domain.ActivityExecuting)
 		_ = v
 	case omprpc.ToolExecutionEndEvent:
@@ -256,11 +259,11 @@ func (s *Supervisor) recordFrame(frame omprpc.RpcServerFrame) {
 	case omprpc.AgentEndEvent:
 		s.refreshActivity()
 	case omprpc.SessionSettledEvent:
+		s.setSettled(true)
 		s.setActivity(domain.ActivityIdle)
 		s.refreshCost(frameContext())
 		s.heartbeatNow()
 	case omprpc.PromptResultEvent:
-		s.promptFinished(v)
 		s.refreshCost(frameContext())
 		s.heartbeatNow()
 	case omprpc.UnknownNotification:

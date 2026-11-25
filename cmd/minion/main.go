@@ -191,7 +191,8 @@ func mustGetwd() string {
 // serve runs the controller.
 func runServe(args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ExitOnError)
-	addr := flags.String("addr", env("MINION_ADDR", ":8080"), "listen address")
+	addr := flags.String("addr", env("MINION_ADDR", ":8080"), "operator listen address")
+	internalAddr := flags.String("internal-addr", env("MINION_INTERNAL_ADDR", ":8081"), "actor listen address")
 	_ = flags.Parse(args)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -258,8 +259,8 @@ func runServe(args []string) error {
 		CAPath:           caFile,
 		TokenPath:        env("MINION_TOKEN_FILE", "/var/run/secrets/minion/api-token"),
 		Atespace:         atespace,
-		ControlURL:       env("MINION_CONTROL_URL", "http://minion-controller.minion-system.svc.cluster.local:8080"),
-		ControlHost:      env("MINION_CONTROL_HOST", "minion-controller.minion-system.svc.cluster.local:8080"),
+		ControlURL:       env("MINION_CONTROL_URL", "http://minion-controller.minion-system.svc.cluster.local:8081"),
+		ControlHost:      env("MINION_CONTROL_HOST", "minion-controller.minion-system.svc.cluster.local:8081"),
 		ControlAudience:  audience,
 		ActorImage:       os.Getenv("MINION_ACTOR_IMAGE"),
 		LiteLLMHost:      env("MINION_LITELLM_HOST", "litellm-proxy.p.shared.int"),
@@ -328,7 +329,12 @@ func runServe(args []string) error {
 
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           svc.Handler(static),
+		Handler:           svc.PublicHandler(static),
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	actorServer := &http.Server{
+		Addr:              *internalAddr,
+		Handler:           svc.ActorHandler(),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 	go func() {
@@ -341,12 +347,22 @@ func runServe(args []string) error {
 		shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdown)
+		_ = actorServer.Shutdown(shutdown)
 	}()
-	fmt.Fprintf(os.Stderr, "minion controller listening on %s (forge=%s registry=%s)\n", *addr, forgeName, registryRepo)
-	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	fmt.Fprintf(os.Stderr, "minion controller listening on %s (operator) and %s (actors): forge=%s registry=%s\n",
+		*addr, *internalAddr, forgeName, registryRepo)
+	errs := make(chan error, 2)
+	go func() { errs <- server.ListenAndServe() }()
+	go func() { errs <- actorServer.ListenAndServe() }()
+	var serveErr error
+	for range 2 {
+		err := <-errs
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && serveErr == nil {
+			serveErr = err
+			stop()
+		}
 	}
-	return nil
+	return serveErr
 }
 
 // staticVerifier maps an agent id token to the stored actor uid. It exists for
@@ -427,24 +443,59 @@ func runActor(args []string) error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigs)
+	ctx, stop := actorSignals(sigs, sup.RequestEviction)
 	defer stop()
 	fmt.Fprintf(os.Stderr, "minion actor %s listening on %s\n", sup.Identity().Name, *addr)
 	return sup.Run(ctx)
+}
+
+// actorSignals keeps this process alive through an ATE eviction. ATE signals
+// only PID 1 and then captures the actor with a synchronous SuspendActor, so a
+// SIGTERM that unwound the process would lose the turn in flight and leave the
+// platform with nothing to snapshot. SIGTERM therefore asks the controller for
+// a suspend and the supervisor keeps serving; SIGINT is a local stop.
+func actorSignals(sigs <-chan os.Signal, requestEviction func()) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case sig := <-sigs:
+				if sig == syscall.SIGTERM {
+					requestEviction()
+					continue
+				}
+				cancel()
+				return
+			}
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		<-done
+	}
 }
 
 // runUI port-forwards the controller and prints its URL.
 func runUI(args []string) error {
 	flags := flag.NewFlagSet("ui", flag.ExitOnError)
 	namespace := flags.String("namespace", env("MINION_NAMESPACE", "minion-system"), "controller namespace")
-	service := flags.String("service", "minion-controller", "controller service")
+	deployment := flags.String("deployment", "deployment/minion-controller", "controller deployment")
 	port := flags.Int("port", 8080, "local port")
 	_ = flags.Parse(args)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	url := fmt.Sprintf("http://localhost:%d", *port)
-	cmd := exec.CommandContext(ctx, "kubectl", "port-forward", "-n", *namespace, "svc/"+*service, fmt.Sprintf("%d:8080", *port))
+	// The operator API has no Service: a port-forward to the deployment is the
+	// only way in, and it is authorized by Kubernetes RBAC.
+	cmd := exec.CommandContext(ctx, "kubectl", "port-forward", "-n", *namespace, *deployment, fmt.Sprintf("%d:8080", *port))
 	cmd.Stdout = io.Discard
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {

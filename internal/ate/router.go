@@ -62,11 +62,13 @@ func NewRouter(cfg RouterConfig, atespace string) (*Router, error) {
 		},
 	}
 	transport := &http.Transport{
-		TLSClientConfig:       tlsCfg,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       90 * time.Second,
-		ResponseHeaderTimeout: 90 * time.Second,
+		TLSClientConfig:   tlsCfg,
+		ForceAttemptHTTP2: true,
+		MaxIdleConns:      16,
+		IdleConnTimeout:   90 * time.Second,
+		// No response-header timeout: a router call parks until the actor is
+		// resumed and initialized, which is a caller-context decision, not a
+		// property of the transport.
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -95,10 +97,12 @@ func (r *Router) Invoke(ctx context.Context, agentID string, req InvokeRequest) 
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("ate-target-actor", r.atespace+"/"+agentID)
 	for k, v := range req.Header {
 		httpReq.Header.Set(k, v)
 	}
+	// The routing header is written last: a caller-supplied header can never
+	// redirect the call to another actor.
+	httpReq.Header.Set("ate-target-actor", r.atespace+"/"+agentID)
 	if len(req.Body) > 0 && httpReq.Header.Get("Content-Type") == "" {
 		httpReq.Header.Set("Content-Type", "application/json")
 	}

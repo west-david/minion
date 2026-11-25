@@ -45,6 +45,10 @@ type Control interface {
 	Children(ctx context.Context, agentID string) (json.RawMessage, error)
 	LookupActions(ctx context.Context, agentID string, ids []string) (map[string]ActionState, error)
 	Artifact(ctx context.Context, id string, limit int64) ([]byte, error)
+	// Recover asks the controller to requeue every prompt it marked sent to
+	// this actor. A cold boot lost whatever the actor had not finished, so its
+	// own inbox is not the only evidence of what still owes a turn.
+	Recover(ctx context.Context, agentID string) error
 }
 
 // HTTPControl calls the controller's internal API.
@@ -212,6 +216,12 @@ func (c *HTTPControl) LookupActions(ctx context.Context, agentID string, ids []s
 		return nil, fmt.Errorf("actions response: %w", err)
 	}
 	return out, nil
+}
+
+// Recover asks the controller to requeue the prompts it marked sent.
+func (c *HTTPControl) Recover(ctx context.Context, agentID string) error {
+	_, err := c.post(ctx, "/internal/v1/agents/"+url.PathEscape(agentID)+"/recovery", map[string]any{})
+	return err
 }
 
 // Children lists the caller's direct children from controller state.

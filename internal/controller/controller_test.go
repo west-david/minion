@@ -31,18 +31,25 @@ type fakeRuntime struct {
 	created     map[string]string
 	runs        map[string]domain.RunSpec
 	prompts     map[string][]string
+	promptIDs   map[string][]string
 	states      map[string]ate.State
 	reverts     map[string]int
 	suspendable map[string]bool
 	suspended   map[string]bool
+	evictions   map[string]bool
+	cleared     map[string]int
+	invokes     []string
+	resumeAt    time.Duration
+	revertErr   error
 	createErr   error
 }
 
 func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{
 		created: map[string]string{}, runs: map[string]domain.RunSpec{},
-		prompts: map[string][]string{}, states: map[string]ate.State{},
+		prompts: map[string][]string{}, promptIDs: map[string][]string{}, states: map[string]ate.State{},
 		reverts: map[string]int{}, suspendable: map[string]bool{}, suspended: map[string]bool{},
+		evictions: map[string]bool{}, cleared: map[string]int{},
 	}
 }
 
@@ -65,9 +72,12 @@ func (f *fakeRuntime) CreateAgent(_ context.Context, agentID string) (string, er
 	return uid, nil
 }
 
-func (f *fakeRuntime) Resume(_ context.Context, agentID string) error {
+func (f *fakeRuntime) Resume(ctx context.Context, agentID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if deadline, ok := ctx.Deadline(); ok {
+		f.resumeAt = time.Until(deadline)
+	}
 	f.states[agentID] = ate.StateRunning
 	f.suspended[agentID] = false
 	return nil
@@ -84,6 +94,11 @@ func (f *fakeRuntime) Suspend(_ context.Context, agentID string) error {
 func (f *fakeRuntime) Revert(_ context.Context, agentID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.revertErr != nil {
+		err := f.revertErr
+		f.revertErr = nil
+		return err
+	}
 	f.reverts[agentID]++
 	f.states[agentID] = ate.StateSuspended
 	return nil
@@ -108,6 +123,7 @@ func (f *fakeRuntime) State(_ context.Context, agentID string) (ate.State, error
 func (f *fakeRuntime) Invoke(_ context.Context, agentID string, req ate.InvokeRequest) (*http.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.invokes = append(f.invokes, agentID+" "+req.Method+" "+req.Path)
 	respond := func(code int, body any) *http.Response {
 		b, _ := json.Marshal(body)
 		return &http.Response{StatusCode: code, Body: io.NopCloser(bytes.NewReader(b)), Header: http.Header{}}
@@ -122,17 +138,23 @@ func (f *fakeRuntime) Invoke(_ context.Context, agentID string, req ate.InvokeRe
 		return respond(http.StatusOK, map[string]any{"ok": true, "session_id": "sess-" + agentID}), nil
 	case strings.HasSuffix(req.Path, "/prompts"):
 		var p struct {
-			Message string `json:"message"`
+			RequestID string `json:"request_id"`
+			Message   string `json:"message"`
 		}
 		_ = json.Unmarshal(req.Body, &p)
 		f.prompts[agentID] = append(f.prompts[agentID], p.Message)
+		f.promptIDs[agentID] = append(f.promptIDs[agentID], p.RequestID)
 		return respond(http.StatusAccepted, map[string]any{"accepted": true}), nil
 	case strings.HasSuffix(req.Path, "/state"):
 		suspendable := f.suspendable[agentID]
 		return respond(http.StatusOK, map[string]any{
 			"session_id": "sess-" + agentID, "settled": suspendable, "suspendable": suspendable,
-			"activity": "idle", "cost_usd": 0.01,
+			"activity": "idle", "cost_usd": 0.01, "eviction_requested": f.evictions[agentID],
 		}), nil
+	case strings.HasSuffix(req.Path, "/eviction/clear"):
+		f.evictions[agentID] = false
+		f.cleared[agentID]++
+		return respond(http.StatusOK, map[string]any{"ok": true}), nil
 	case strings.HasSuffix(req.Path, "/abort"):
 		return respond(http.StatusOK, map[string]any{"aborted": true}), nil
 	}

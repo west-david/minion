@@ -280,6 +280,73 @@ func TestEventsAndPromptsAreDeduped(t *testing.T) {
 	}
 }
 
+// A prompt is done only when the actor reported a result for that request, and
+// a crash between delivery and completion puts it back in the queue.
+func TestPromptCompletionIsPerRequestAndRequeueable(t *testing.T) {
+	s := newStore(t)
+	spec := testIntent(t, s, 8, 2)
+	ctx := context.Background()
+	for _, id := range []string{"req-1", "req-2"} {
+		if _, err := s.EnqueuePrompt(ctx, "ag-root", id, "message "+id); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkPromptSent(ctx, "ag-root", id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One request completing never marks its neighbour done.
+	result := domain.Event{
+		EventUID: "ev-result-1", IntentID: spec.ID, AgentID: "ag-root",
+		Type: "minion.prompt_result", SourceQuality: domain.SourceSystem,
+		Payload: []byte(`{"request_id":"req-1","status":"completed"}`), CreatedAt: time.Now().UTC(),
+	}
+	for range 2 { // a replayed frame must not change the outcome
+		if _, err := s.AppendEvents(ctx, []domain.Event{result}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events, err := s.EventsForIntent(ctx, spec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("events = %d, want the replayed result stored once", len(events))
+	}
+	if status := promptStatus(t, s, "req-1"); status != "done" {
+		t.Fatalf("req-1 status = %q, want done", status)
+	}
+	if status := promptStatus(t, s, "req-2"); status != "sent" {
+		t.Fatalf("req-2 status = %q, want the untouched sent row", status)
+	}
+	// The actor crashed mid-turn: only the request without a result is requeued.
+	requeued, err := s.RequeueInFlightPrompts(ctx, "ag-root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(requeued) != 1 || requeued[0] != "req-2" {
+		t.Fatalf("requeued %v, want only req-2", requeued)
+	}
+	if status := promptStatus(t, s, "req-2"); status != "pending" {
+		t.Fatalf("req-2 status = %q, want pending", status)
+	}
+	if status := promptStatus(t, s, "req-1"); status != "done" {
+		t.Fatalf("req-1 status = %q, want done to survive the requeue", status)
+	}
+	if again, err := s.RequeueInFlightPrompts(ctx, "ag-root"); err != nil || len(again) != 0 {
+		t.Fatalf("second requeue = %v (err %v), want nothing left in flight", again, err)
+	}
+}
+
+// promptStatus reads one stored prompt's status.
+func promptStatus(t *testing.T, s *Store, requestID string) string {
+	t.Helper()
+	var status string
+	if err := s.db.QueryRow(`SELECT status FROM prompts WHERE request_id=?`, requestID).Scan(&status); err != nil {
+		t.Fatalf("status of %s: %v", requestID, err)
+	}
+	return status
+}
+
 func TestReviewCannotBeOverwrittenByAnotherReviewer(t *testing.T) {
 	s := newStore(t)
 	spec := testIntent(t, s, 8, 2)

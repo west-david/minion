@@ -90,6 +90,7 @@ type columnMigration struct {
 
 var columnMigrations = []columnMigration{
 	{"intents", "ticket", `ALTER TABLE intents ADD COLUMN ticket TEXT NOT NULL DEFAULT ''`},
+	{"prompts", "done_at", `ALTER TABLE prompts ADD COLUMN done_at TEXT`},
 }
 
 func addMissingColumns(db *sql.DB) error {
@@ -763,6 +764,21 @@ func appendEvents(ctx context.Context, tx *sql.Tx, events []domain.Event) ([]str
 				return nil, err
 			}
 		}
+		// The actor's completion evidence and the event that explains it commit
+		// together, so a prompt is never done without its result on record. A
+		// replayed event lands on the same row and changes nothing.
+		if e.AgentID != "" && e.Type == "minion.prompt_result" {
+			var p struct {
+				RequestID string `json:"request_id"`
+			}
+			if err := json.Unmarshal(payload, &p); err == nil && p.RequestID != "" {
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE prompts SET status='done', done_at=? WHERE agent_id=? AND request_id=?`,
+					ts(at), e.AgentID, p.RequestID); err != nil {
+					return nil, fmt.Errorf("complete prompt %s: %w", p.RequestID, err)
+				}
+			}
+		}
 		acked = append(acked, e.EventUID)
 	}
 	return acked, nil
@@ -965,20 +981,27 @@ func (s *Store) PendingPrompts(ctx context.Context, agentID string) ([]Prompt, e
 	return out, rows.Err()
 }
 
-// MarkPromptsSent marks every pending prompt sent.
-func (s *Store) MarkPromptsSent(ctx context.Context, agentID string) error {
+// MarkPromptSent records that the actor accepted one request. The success of a
+// different request never marks this one: prompts are queued concurrently, and
+// a blanket update would hide a message that was never delivered.
+func (s *Store) MarkPromptSent(ctx context.Context, agentID, requestID string) error {
 	return s.withTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx,
-			`UPDATE prompts SET status='sent', sent_at=? WHERE agent_id=? AND status='pending'`, ts(now()), agentID)
+			`UPDATE prompts SET status='sent', sent_at=? WHERE agent_id=? AND request_id=? AND status='pending'`,
+			ts(now()), agentID, requestID)
 		return err
 	})
 }
 
-// InterruptPrompts marks in-flight prompts interrupted after a cold recovery.
-func (s *Store) InterruptPrompts(ctx context.Context, agentID string) ([]string, error) {
+// RequeueInFlightPrompts returns every prompt the controller believed was
+// delivered to pending. A reverted actor lost whatever it had not completed,
+// so a sent row is not evidence of a turn that happened; the replayed prompt is
+// the cheaper error.
+func (s *Store) RequeueInFlightPrompts(ctx context.Context, agentID string) ([]string, error) {
 	var ids []string
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT request_id FROM prompts WHERE agent_id=? AND status='sent'`, agentID)
+		rows, err := tx.QueryContext(ctx,
+			`SELECT request_id FROM prompts WHERE agent_id=? AND status='sent' ORDER BY created_at, rowid`, agentID)
 		if err != nil {
 			return err
 		}
@@ -991,7 +1014,14 @@ func (s *Store) InterruptPrompts(ctx context.Context, agentID string) ([]string,
 			ids = append(ids, id)
 		}
 		rows.Close()
-		_, err = tx.ExecContext(ctx, `UPDATE prompts SET status='interrupted' WHERE agent_id=? AND status='sent'`, agentID)
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx,
+			`UPDATE prompts SET status='pending', sent_at=NULL WHERE agent_id=? AND status='sent'`, agentID)
 		return err
 	})
 	return ids, err

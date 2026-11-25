@@ -67,8 +67,20 @@ type Supervisor struct {
 	activity    string
 	settled     bool
 	baseSHA     string
+	// evicting records that ATE asked for this actor's process. The process
+	// keeps serving so the platform can capture it; only the controller
+	// writes the phase that follows.
+	evicting bool
+	// runReady is true only after OMP and a durable prompt queue exist. A
+	// /runs retry that finds it false sets the run up again rather than
+	// reporting a success with nothing behind it.
+	runReady bool
+	// lifecycleCtx belongs to the process, not to the /runs request that
+	// started it: the prompt loop outlives that response.
+	lifecycleCtx   context.Context
+	promptLoopOnce sync.Once
 
-	prompts       chan promptRequest
+	promptWake    chan struct{}
 	heartbeatWake chan struct{}
 }
 
@@ -76,6 +88,9 @@ type promptRequest struct {
 	ID       string
 	Message  string
 	Recovery bool
+	// CreatedAt orders the durable inbox. A retry keeps the original time, so
+	// queueing the same request twice cannot reorder it.
+	CreatedAt time.Time
 }
 
 // New builds the supervisor and reads its identity.
@@ -134,14 +149,17 @@ func New(cfg Config) (*Supervisor, error) {
 		return nil, err
 	}
 	return &Supervisor{
-		cfg:           cfg,
-		identity:      id,
-		control:       cfg.Control,
-		launch:        cfg.Launch,
-		journal:       &actionJournal{path: filepath.Join(cfg.Root, "actions.jsonl")},
-		outbox:        box,
-		activity:      domain.ActivityOffline,
-		prompts:       make(chan promptRequest, 64),
+		cfg:      cfg,
+		identity: id,
+		control:  cfg.Control,
+		launch:   cfg.Launch,
+		journal:  &actionJournal{path: filepath.Join(cfg.Root, "actions.jsonl")},
+		outbox:   box,
+		activity: domain.ActivityOffline,
+		// A caller that drives initRun directly has no Run context; the
+		// process replaces this before it serves /runs.
+		lifecycleCtx:  context.Background(),
+		promptWake:    make(chan struct{}, 1),
 		heartbeatWake: make(chan struct{}, 1),
 	}, nil
 }
@@ -185,6 +203,7 @@ func (s *Supervisor) Handler() http.Handler {
 	mux.HandleFunc("POST /actor/v1/runs", s.handleRun)
 	mux.HandleFunc("POST /actor/v1/prompts", s.handlePrompt)
 	mux.HandleFunc("POST /actor/v1/abort", s.handleAbort)
+	mux.HandleFunc("POST /actor/v1/eviction/clear", s.handleClearEviction)
 	mux.HandleFunc("GET /actor/v1/state", s.handleState)
 	mux.HandleFunc("GET /actor/v1/workspace", s.handleWorkspace)
 	return mux
@@ -195,6 +214,9 @@ func (s *Supervisor) Handler() http.Handler {
 func (s *Supervisor) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	s.mu.Lock()
+	s.lifecycleCtx = ctx
+	s.mu.Unlock()
 	go s.heartbeatLoop(ctx)
 	go s.outbox.pump(ctx, s)
 	// The router forwards a plain HTTP(S) call to the actor's port 80, while
@@ -276,14 +298,41 @@ func (s *Supervisor) initRun(ctx context.Context, spec domain.RunSpec) error {
 		return errors.New("actor: run needs intent_id and role")
 	}
 	s.mu.Lock()
-	if s.run != nil {
-		same := s.run.IntentID == spec.IntentID && s.run.AgentID == spec.AgentID
-		s.mu.Unlock()
-		if same {
+	bound := s.run
+	ready := s.runReady && s.omp != nil && s.sessionID != ""
+	session := s.sessionID
+	s.mu.Unlock()
+	if bound != nil {
+		if bound.IntentID != spec.IntentID || bound.AgentID != spec.AgentID {
+			return errors.New("actor: already bound to another run")
+		}
+		if ready {
+			// The run is live. A retry that names a crash reconciles once per
+			// crash id; a retry of the same id is a no-op.
+			if spec.RecoveryID != "" {
+				return s.recover(ctx, session, spec.RecoveryID)
+			}
 			return nil
 		}
-		return errors.New("actor: already bound to another run")
+		// A previous attempt failed part way through. Its leftovers are not a
+		// run, so set the run up again instead of reporting success with no
+		// OMP process and no prompt queue.
 	}
+	if err := s.setupRun(ctx, spec); err != nil {
+		s.closeOMP()
+		s.mu.Lock()
+		s.runReady = false
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// setupRun provisions the workspace and role, starts OMP, and makes prompt
+// processing durable. Everything that can fail happens before runReady, so a
+// controller retry either finds a complete run or sets one up again.
+func (s *Supervisor) setupRun(ctx context.Context, spec domain.RunSpec) error {
+	s.mu.Lock()
 	s.run = &spec
 	s.mu.Unlock()
 
@@ -351,42 +400,62 @@ func (s *Supervisor) initRun(ctx context.Context, spec domain.RunSpec) error {
 	s.recovered = recovered
 	session := s.sessionID
 	s.mu.Unlock()
-	go s.promptLoop()
-	s.setActivity(domain.ActivityIdle)
-	s.replayInbox()
 
+	// Durable work before traffic: reconciliation and the first prompt land in
+	// the inbox before the loop can deliver anything, so a setup that fails
+	// here costs a retry rather than a model turn nobody recorded.
 	if recovered {
-		go s.recover(ctx, session)
-		return nil
-	}
-	return s.enqueuePrompt(promptRequest{
+		if spec.RecoveryID == "" {
+			// Cold boot: the controller requeues every prompt it believed was
+			// delivered, because the actor lost whatever it had not finished.
+			if err := s.control.Recover(ctx, spec.AgentID); err != nil {
+				return err
+			}
+		}
+		if err := s.recover(ctx, session, spec.RecoveryID); err != nil {
+			return err
+		}
+	} else if err := s.enqueuePrompt(promptRequest{
 		ID:      "initial-" + session,
 		Message: s.taskPrompt(&role, ""),
-	})
+	}); err != nil {
+		return err
+	}
+	s.setActivity(domain.ActivityIdle)
+	s.mu.Lock()
+	s.runReady = true
+	s.mu.Unlock()
+	s.startPromptLoop()
+	return nil
 }
 
 // recover reconciles host calls that were in flight when the process died and
-// then sends exactly one continuation prompt.
-func (s *Supervisor) recover(ctx context.Context, session string) {
-	marker := filepath.Join(s.cfg.Root, "recovery", session)
-	if _, err := os.Stat(marker); err == nil {
-		return
+// then queues exactly one continuation prompt per crash id. The marker is
+// written after the prompt is durable, so a retry of the same crash never
+// queues a second one.
+func (s *Supervisor) recover(ctx context.Context, sessionID, recoveryID string) error {
+	if recoveryID == "" {
+		recoveryID = "cold-" + sessionID
 	}
-	_ = writeJSONAtomic(marker, map[string]string{"session_id": session})
+	marker := filepath.Join(s.cfg.Root, "recovery", recoveryID)
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	}
 	continuation := s.reconcile(ctx)
 	s.mu.Lock()
 	role := s.role
 	s.mu.Unlock()
 	if role == nil {
-		return
+		return errors.New("actor: recovery has no role bundle")
 	}
 	if err := s.enqueuePrompt(promptRequest{
-		ID:       "recovery-" + session,
+		ID:       "recovery-" + recoveryID,
 		Message:  s.taskPrompt(role, continuation),
 		Recovery: true,
 	}); err != nil {
-		s.logf("enqueue recovery prompt: %v", err)
+		return err
 	}
+	return writeJSONAtomic(marker, map[string]string{"session_id": sessionID, "recovery_id": recoveryID})
 }
 
 // reconcile settles unfinished host calls against controller state. A call the
@@ -543,36 +612,74 @@ type Snapshot struct {
 	WithTools     bool    `json:"with_tools"`
 	Recovered     bool    `json:"recovered"`
 	Suspendable   bool    `json:"suspendable"`
+	// EvictionRequested says ATE is evicting this actor. The controller
+	// checkpoints it itself, because the platform only signals the actor's
+	// main process and that process has to stay alive for the capture.
+	EvictionRequested bool `json:"eviction_requested"`
+}
+
+// RequestEviction records that ATE is evicting this actor. It closes nothing:
+// the supervisor keeps serving until the platform's snapshot is taken, and the
+// controller then writes the suspended phase.
+func (s *Supervisor) RequestEviction() {
+	s.mu.Lock()
+	s.evicting = true
+	s.mu.Unlock()
+	s.heartbeatNow()
+}
+
+// ClearEviction drops a request the controller already acted on. A snapshot
+// captured during eviction restores the bit, so a resume clears it before the
+// agent is marked running again.
+func (s *Supervisor) ClearEviction() {
+	s.mu.Lock()
+	s.evicting = false
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) handleClearEviction(w http.ResponseWriter, _ *http.Request) {
+	s.ClearEviction()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Supervisor) snapshot(ctx context.Context) Snapshot {
 	s.mu.Lock()
 	snap := Snapshot{
-		AgentID:       s.identity.Name,
-		SessionID:     s.sessionID,
-		CostUSD:       s.cost,
-		Activity:      s.activity,
-		ActiveTools:   s.activeTools,
-		WithTools:     s.withTools,
-		Recovered:     s.recovered,
-		OutboxPending: s.outbox.Count(),
-		InboxPending:  s.inboxPending(),
+		AgentID:           s.identity.Name,
+		SessionID:         s.sessionID,
+		CostUSD:           s.cost,
+		Activity:          s.activity,
+		ActiveTools:       s.activeTools,
+		WithTools:         s.withTools,
+		Recovered:         s.recovered,
+		OutboxPending:     s.outbox.Count(),
+		InboxPending:      s.inboxPending(),
+		EvictionRequested: s.evicting,
 	}
 	client := s.omp
-	settled := s.settled
 	s.mu.Unlock()
-	if client != nil && ctx != nil {
-		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if state, err := client.GetState(callCtx); err == nil {
-			settled = state.IsSettled
-			s.mu.Lock()
-			s.settled = settled
-			s.mu.Unlock()
+	// Settlement is read from OMP, never assumed. A process that cannot be
+	// asked is not settled: the controller must not mistake an unreadable
+	// actor for an idle one and checkpoint it mid-turn.
+	settled := false
+	if client != nil {
+		if ctx == nil {
+			ctx = context.Background()
 		}
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		state, err := client.GetState(callCtx)
 		cancel()
+		if err == nil {
+			settled = state.IsSettled
+		}
 	}
+	s.mu.Lock()
+	s.settled = settled
+	s.mu.Unlock()
 	snap.Settled = settled
-	snap.Suspendable = settled && snap.InboxPending == 0 && snap.ActiveTools == 0 && snap.OutboxPending == 0
+	snap.Suspendable = settled &&
+		snap.InboxPending == 0 && snap.ActiveTools == 0 && snap.OutboxPending == 0 &&
+		snap.Activity != domain.ActivityThinking && snap.Activity != domain.ActivityExecuting
 	return snap
 }
 
@@ -626,47 +733,147 @@ func (s *Supervisor) heartbeatLoop(ctx context.Context) {
 	}
 }
 
-func (s *Supervisor) promptLoop() {
-	for req := range s.prompts {
-		s.deliver(req)
+// startPromptLoop starts the single delivery loop. It runs on the process
+// context, never on the /runs request that triggered it.
+func (s *Supervisor) startPromptLoop() {
+	s.promptLoopOnce.Do(func() {
+		s.mu.Lock()
+		ctx := s.lifecycleCtx
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		go s.promptLoop(ctx)
+	})
+}
+
+// promptLoop drains the durable inbox. It reads state instead of trusting a
+// channel, so a restart or a failed delivery picks up where it stopped.
+func (s *Supervisor) promptLoop(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		req, ok, err := s.nextPrompt()
+		if err != nil {
+			s.logf("inbox scan: %v", err)
+		}
+		if ok {
+			if err := s.deliver(ctx, req); err != nil {
+				s.logf("prompt %s: %v", req.ID, err)
+				// The request stays unfinished; a failed turn is retried, never
+				// dropped. The pause keeps a broken transport from hot-looping.
+				if !sleepCtx(ctx, 2*time.Second) {
+					return
+				}
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.promptWake:
+		case <-ticker.C:
+		}
 	}
 }
 
-// deliver sends one prompt. The request id is the dedupe key: a controller
-// retry of the same id never reaches the model twice.
-func (s *Supervisor) deliver(req promptRequest) {
-	marker := filepath.Join(s.cfg.Root, "sent", req.ID)
-	if _, err := os.Stat(marker); err == nil {
-		return
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
-	if err := writeJSONAtomic(marker, map[string]string{"request_id": req.ID}); err != nil {
+}
+
+// nextPrompt returns the oldest queue entry without a completion marker.
+func (s *Supervisor) nextPrompt() (promptRequest, bool, error) {
+	entries, err := os.ReadDir(filepath.Join(s.cfg.Root, "inbox"))
+	if err != nil {
+		return promptRequest{}, false, err
+	}
+	pending := make([]promptRequest, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".json")
+		if _, err := os.Stat(filepath.Join(s.cfg.Root, "sent", id+".done")); err == nil {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(s.cfg.Root, "inbox", e.Name()))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return promptRequest{}, false, err
+		}
+		var req promptRequest
+		if err := json.Unmarshal(raw, &req); err != nil || req.ID == "" || req.Message == "" {
+			s.logf("inbox entry %s is unreadable: %v", e.Name(), err)
+			continue
+		}
+		pending = append(pending, req)
+	}
+	if len(pending) == 0 {
+		return promptRequest{}, false, nil
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		if !pending[i].CreatedAt.Equal(pending[j].CreatedAt) {
+			return pending[i].CreatedAt.Before(pending[j].CreatedAt)
+		}
+		return pending[i].ID < pending[j].ID
+	})
+	return pending[0], true, nil
+}
+
+func (s *Supervisor) wakePromptLoop() {
+	select {
+	case s.promptWake <- struct{}{}:
+	default:
+	}
+}
+
+// deliver sends one prompt and records its completion. The request id is the
+// dedupe key: a controller retry of the same id never reaches the model twice,
+// and a turn that finished without its marker is replayed rather than dropped.
+// A transport failure leaves the request unfinished for the next scan.
+func (s *Supervisor) deliver(ctx context.Context, req promptRequest) error {
+	started := filepath.Join(s.cfg.Root, "sent", req.ID)
+	if err := writeJSONAtomic(started, map[string]string{"request_id": req.ID}); err != nil {
 		s.logf("prompt marker: %v", err)
-		return
 	}
 	s.mu.Lock()
 	client := s.omp
 	session := s.sessionID
 	s.mu.Unlock()
 	if client == nil {
-		_ = os.Remove(marker)
-		s.logf("prompt %s dropped: no omp process", req.ID)
-		return
+		return errors.New("no live omp process")
 	}
 	s.mu.Lock()
 	if isSticky(s.activity) {
 		s.activity = domain.ActivityThinking
 	}
 	s.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), s.promptTimeout(req))
+	turnCtx, cancel := context.WithTimeout(ctx, s.promptTimeout(req))
 	defer cancel()
-	turn, err := client.PromptAndWait(ctx, omprpc.PromptCommand{Message: req.Message}, s.promptTimeout(req))
+	turn, err := client.PromptAndWait(turnCtx, omprpc.PromptCommand{Message: req.Message}, s.promptTimeout(req))
 	if err != nil {
-		_ = os.Remove(marker)
 		s.logf("prompt %s failed: %v", req.ID, err)
 		s.emit("minion.prompt_failed", json.RawMessage(fmt.Sprintf(`{"request_id":%q,"error":%q}`, req.ID, err.Error())))
-		return
+		return err
 	}
-	_ = writeJSONAtomic(filepath.Join(s.cfg.Root, "sent", req.ID+".done"), map[string]string{"request_id": req.ID, "session_id": session})
+	// Any terminal turn result completes the request, including an aborted or
+	// errored one: the model saw the message, so replaying it would duplicate
+	// work rather than recover it.
+	if err := writeJSONAtomic(filepath.Join(s.cfg.Root, "sent", req.ID+".done"), map[string]string{"request_id": req.ID, "session_id": session}); err != nil {
+		s.logf("prompt completion marker: %v", err)
+	}
 	status := ""
 	if turn.Result != nil {
 		status = string(turn.Result.Status)
@@ -685,6 +892,7 @@ func (s *Supervisor) deliver(req promptRequest) {
 		s.setActivity(domain.ActivityCompleted)
 	}
 	s.refreshCost(context.Background())
+	return nil
 }
 
 func (s *Supervisor) promptTimeout(req promptRequest) time.Duration {
@@ -697,54 +905,27 @@ func (s *Supervisor) promptTimeout(req promptRequest) time.Duration {
 	return time.Duration(limit)*time.Second + 2*time.Minute
 }
 
-// enqueuePrompt persists the request in the inbox before it can be observed
-// anywhere else, then hands it to the delivery loop.
+// enqueuePrompt persists the request in the durable inbox and wakes the loop.
+// The inbox is the queue: no in-memory limit can reject a message the
+// controller already recorded, and a retry of the same id is a no-op.
 func (s *Supervisor) enqueuePrompt(req promptRequest) error {
+	if req.CreatedAt.IsZero() {
+		req.CreatedAt = s.cfg.Clock()
+	}
 	path := filepath.Join(s.cfg.Root, "inbox", req.ID+".json")
-	if _, err := os.Stat(path); err == nil {
-		return nil
+	if _, err := os.Stat(path); err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if err := writeJSONAtomic(path, req); err != nil {
+			return err
+		}
 	}
-	if err := writeJSONAtomic(path, req); err != nil {
-		return err
-	}
-	select {
-	case s.prompts <- req:
-		return nil
-	default:
-		return errors.New("actor: prompt queue is full")
-	}
+	s.wakePromptLoop()
+	return nil
 }
 
-// replayInbox requeues prompts persisted before a restart.
-func (s *Supervisor) replayInbox() {
-	entries, err := os.ReadDir(filepath.Join(s.cfg.Root, "inbox"))
-	if err != nil {
-		return
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		id := strings.TrimSuffix(e.Name(), ".json")
-		if _, err := os.Stat(filepath.Join(s.cfg.Root, "sent", id)); err == nil {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(s.cfg.Root, "inbox", e.Name()))
-		if err != nil {
-			continue
-		}
-		var req promptRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			continue
-		}
-		select {
-		case s.prompts <- req:
-		default:
-		}
-	}
-}
-
+// inboxPending counts queued requests that have no completion marker.
 func (s *Supervisor) inboxPending() int {
 	entries, err := os.ReadDir(filepath.Join(s.cfg.Root, "inbox"))
 	if err != nil {
@@ -756,7 +937,7 @@ func (s *Supervisor) inboxPending() int {
 			continue
 		}
 		id := strings.TrimSuffix(e.Name(), ".json")
-		if _, err := os.Stat(filepath.Join(s.cfg.Root, "sent", id)); err != nil {
+		if _, err := os.Stat(filepath.Join(s.cfg.Root, "sent", id+".done")); err != nil {
 			n++
 		}
 	}
@@ -778,6 +959,14 @@ func (s *Supervisor) setActivity(a string) {
 	s.activity = a
 }
 
+// setSettled records the last settlement OMP reported. The snapshot asks OMP
+// again, so this is the fallback for a client that has stopped answering.
+func (s *Supervisor) setSettled(settled bool) {
+	s.mu.Lock()
+	s.settled = settled
+	s.mu.Unlock()
+}
+
 func (s *Supervisor) refreshActivity() {
 	s.mu.Lock()
 	sticky := isSticky(s.activity)
@@ -789,15 +978,6 @@ func (s *Supervisor) refreshActivity() {
 
 func isSticky(a string) bool {
 	return a == domain.ActivityBlocked || a == domain.ActivityCompleted || a == domain.ActivityLimitsExceeded
-}
-
-// promptFinished marks the request done when OMP reports its own result.
-func (s *Supervisor) promptFinished(ev omprpc.PromptResultEvent) {
-	if ev.ID == nil || *ev.ID == "" {
-		return
-	}
-	id := *ev.ID
-	_ = writeJSONAtomic(filepath.Join(s.cfg.Root, "sent", id+".done"), map[string]string{"request_id": id})
 }
 
 func (s *Supervisor) refreshCost(ctx context.Context) {

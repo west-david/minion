@@ -10,10 +10,14 @@ the registry that made the run possible. A human merges.
 
 - **Controller** (Go, single replica, SQLite on a PVC). The only writer of
   intent and agent state, the only component with forge credentials, and the
-  only thing that calls ATE lifecycle RPCs.
+  only thing that calls ATE lifecycle RPCs. It serves two listeners: the
+  operator API and UI on 8080, reached only through `minion ui`'s port-forward,
+  and the authenticated actor API on 8081, the only port a Service exposes. An
+  ATE egress rule matches host and port rather than path, so the port is the
+  boundary.
 - **Actors** (`minion actor` in a pinned image). One per agent, each with a
   durable directory, an OMP RPC session, and a fixed role allowlist. Actors
-  reach the controller and the model gateway; nothing else.
+  reach the controller's actor listener and the model gateway; nothing else.
 - **Registry** (`registry/`). Role templates and prompts, embedded as built-ins
   and overlaid by a registry repository's default branch. A distiller may
   propose one new skill or template; it takes effect only after a human merges.
@@ -36,8 +40,13 @@ These are enforced in code, not convention:
 
 - Budget, depth, agent count and deadline are checked in one `BEGIN IMMEDIATE`
   transaction at spawn, so concurrent children cannot both take the last slot.
-- A spawn or prompt retry is keyed by its tool-call or request id: a lost
-  response returns the existing child or is dropped, never duplicated.
+- A spawn retry is keyed by its tool-call id: a lost response returns the
+  existing child, never a duplicate.
+- A prompt is done only when the actor reported a result for that request.
+  Delivery is at-least-once across a crash: a revert requeues every prompt the
+  controller counted as delivered, so a lost turn repeats rather than
+  disappearing. A retry of the same request while its turn is still running
+  reaches the model once.
 - Only a coder may publish a result; only an assigned reviewer may review it;
   only the root coordinator may complete an intent. The token names the actor,
   never the request body.
@@ -50,8 +59,16 @@ These are enforced in code, not convention:
   excludes `task` and `eval`, the config denies both, and the process runs with
   `PI_PY=0`/`PI_JS=0`, so an in-process subagent cannot stand in for an ATE
   actor.
-- Suspend is synchronous and only happens when OMP is settled, the inbox is
-  empty, no host tool is running, and the outbox is acknowledged.
+- Suspend is synchronous and, for an idle checkpoint, only happens when OMP is
+  settled, the inbox is empty, no host tool is running, and the outbox is
+  acknowledged. An ATE eviction is the exception: SIGTERM asks the controller
+  for a suspend and the actor keeps serving until the snapshot is taken, so a
+  turn in flight is captured instead of lost. A resume clears the request before
+  the agent is running again.
+- The controller reconciles crashes from the platform's state, not its own
+  guess: a revert the platform completed is finished even if the controller
+  died before recording it, and a revert failure is retried without counting a
+  second crash.
 - A duplicate spawn is refused: an exact repeat of an objective returns the
   live child, and a paraphrase that normalises to the same branch slug is
   denied with `duplicate_spawn`, so one task never costs two actors.

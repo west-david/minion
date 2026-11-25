@@ -279,7 +279,7 @@ func (s *Service) SuspendAgent(ctx context.Context, agentID string) error {
 	if !snap.Suspendable {
 		return fmt.Errorf("actor is not idle: settled=%v inbox=%d tools=%d outbox=%d", snap.Settled, snap.InboxPending, snap.ActiveTools, snap.OutboxPending)
 	}
-	if err := s.cfg.Runtime.Suspend(ctx, agentID); err != nil {
+	if err := s.suspendRuntime(ctx, agentID); err != nil {
 		return err
 	}
 	if err := s.cfg.Store.SetAgentPhase(ctx, agentID, domain.AgentSuspended); err != nil {
@@ -291,22 +291,59 @@ func (s *Service) SuspendAgent(ctx context.Context, agentID string) error {
 	return s.event(ctx, agent.IntentID, agentID, "agent_suspended", domain.SourceSystem, map[string]any{"session_id": snap.SessionID})
 }
 
-// ResumeAgent wakes an actor.
+// ResumeAgent wakes an actor. ATE owns the actor's state, so the platform call
+// comes before any stored phase: a resume that fails leaves the controller's
+// view of the actor exactly as it was.
 func (s *Service) ResumeAgent(ctx context.Context, agentID string) error {
 	agent, err := s.cfg.Store.GetAgent(ctx, agentID)
 	if err != nil {
 		return err
 	}
-	if err := s.cfg.Store.SetAgentPhase(ctx, agentID, domain.AgentResuming); err != nil {
+	if agent.Phase == domain.AgentCrashed {
+		// A crashed actor's snapshot is not the one the controller believes it
+		// has. The reconciler reverts it; waking it here would resume from the
+		// wrong state.
+		return fmt.Errorf("%w: agent %s crashed; the reconciler reverts it before resuming", store.ErrConflict, agentID)
+	}
+	resumeCtx, cancel := context.WithTimeout(ctx, resumeBudget)
+	err = s.cfg.Runtime.Resume(resumeCtx, agentID)
+	cancel()
+	if err != nil {
 		return err
 	}
-	if err := s.cfg.Runtime.Resume(ctx, agentID); err != nil {
+	// A snapshot captured during an eviction restores the actor's eviction bit,
+	// so it is cleared before the actor is running again: otherwise the next
+	// reconcile would suspend the actor it just woke.
+	if err := s.clearEviction(ctx, agentID); err != nil {
 		return err
 	}
 	if err := s.cfg.Store.SetAgentPhase(ctx, agentID, domain.AgentRunning); err != nil {
 		return err
 	}
 	return s.event(ctx, agent.IntentID, agentID, "agent_resumed", domain.SourceSystem, nil)
+}
+
+// suspendRuntime checkpoints an actor synchronously, with the budget a durable
+// snapshot needs rather than the reconcile tick's.
+func (s *Service) suspendRuntime(ctx context.Context, agentID string) error {
+	callCtx, cancel := context.WithTimeout(ctx, suspendBudget)
+	defer cancel()
+	return s.cfg.Runtime.Suspend(callCtx, agentID)
+}
+
+// clearEviction drops the actor's eviction request. The actor keeps serving
+// through an eviction, so the request outlives the suspend that consumed it.
+func (s *Service) clearEviction(ctx context.Context, agentID string) error {
+	callCtx, cancel := context.WithTimeout(ctx, stateBudget)
+	defer cancel()
+	code, body, err := s.actorPost(callCtx, agentID, "/actor/v1/eviction/clear", map[string]any{})
+	if err != nil {
+		return err
+	}
+	if code/100 != 2 {
+		return fmt.Errorf("clear eviction %s: %s: %s", agentID, http.StatusText(code), truncate(string(body), 256))
+	}
+	return nil
 }
 
 // Cancel stops every actor and marks the intent cancelled.
@@ -324,15 +361,7 @@ func (s *Service) Cancel(ctx context.Context, intentID string) error {
 		if a.Phase == domain.AgentDeleted {
 			continue
 		}
-		if a.ActorUID != "" {
-			if err := s.abortActor(ctx, a.ID); err != nil {
-				errs = append(errs, err)
-			}
-			if err := s.cfg.Runtime.Suspend(ctx, a.ID); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		if err := s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentSuspended); err != nil {
+		if err := s.stopActor(ctx, a); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -341,6 +370,48 @@ func (s *Service) Cancel(ctx context.Context, intentID string) error {
 	}
 	if err := s.event(ctx, intentID, "", "intent_cancelled", domain.SourceSystem, map[string]any{"previous_phase": in.Phase}); err != nil {
 		return err
+	}
+	return errors.Join(errs...)
+}
+
+// stopActor brings one actor to rest for a terminal intent. ATE owns the
+// lifecycle, so the state it reports decides what to do: an abort only on a
+// running actor, a suspend only where the platform can take a snapshot, and no
+// stored suspension for an actor the platform has already lost.
+func (s *Service) stopActor(ctx context.Context, a domain.Agent) error {
+	if a.ActorUID == "" {
+		// No actor was ever created, so there is nothing to stop.
+		return s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentSuspended)
+	}
+	stateCtx, cancel := context.WithTimeout(ctx, stateBudget)
+	state, err := s.cfg.Runtime.State(stateCtx, a.ID)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("state %s: %w", a.ID, err)
+	}
+	var errs []error
+	if state == ate.StateRunning {
+		if err := s.abortActor(ctx, a.ID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	switch state {
+	case ate.StateRunning, ate.StateSuspending, ate.StateSuspended:
+		if err := s.suspendRuntime(ctx, a.ID); err != nil {
+			return errors.Join(append(errs, fmt.Errorf("suspend %s: %w", a.ID, err))...)
+		}
+		if err := s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentSuspended); err != nil {
+			errs = append(errs, err)
+		}
+	case ate.StateCrashed:
+		// A crashed actor has nothing to abort or suspend; the reconciler
+		// reverts it. Recording a suspension here would claim a checkpoint the
+		// platform never took.
+		if a.Phase != domain.AgentCrashed {
+			if err := s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentCrashed); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -355,11 +426,9 @@ func (s *Service) Fail(ctx context.Context, in domain.Intent, reason string) err
 		if a.Phase == domain.AgentDeleted {
 			continue
 		}
-		if a.ActorUID != "" {
-			_ = s.abortActor(ctx, a.ID)
-			_ = s.cfg.Runtime.Suspend(ctx, a.ID)
+		if err := s.stopActor(ctx, a); err != nil {
+			s.logf("stop %s: %v", a.ID, err)
 		}
-		_ = s.cfg.Store.SetAgentPhase(ctx, a.ID, domain.AgentSuspended)
 	}
 	if err := s.cfg.Store.SetIntentPhase(ctx, in.ID, domain.IntentFailed, reason); err != nil {
 		return err
@@ -1083,10 +1152,16 @@ func (s *Service) RegistryInfo() (string, []string) {
 	return s.cfg.Registry.Commit(), s.cfg.Registry.Files()
 }
 
-// WorkspaceState proxies the actor's own Git position and file listing.
+// WorkspaceState proxies the actor's own Git position and file listing. The
+// read goes through the router, which resumes a suspended actor, so it is
+// allowed only while the agent is running.
 func (s *Service) WorkspaceState(ctx context.Context, agentID string) (json.RawMessage, error) {
-	if _, err := s.cfg.Store.GetAgent(ctx, agentID); err != nil {
+	agent, err := s.cfg.Store.GetAgent(ctx, agentID)
+	if err != nil {
 		return nil, err
+	}
+	if agent.Phase != domain.AgentRunning {
+		return nil, fmt.Errorf("%w: agent %s is %s; reading its workspace would wake it", store.ErrConflict, agentID, agent.Phase)
 	}
 	resp, err := s.cfg.Runtime.Invoke(ctx, agentID, ate.InvokeRequest{Method: http.MethodGet, Path: "/actor/v1/workspace"})
 	if err != nil {
@@ -1106,7 +1181,9 @@ func (s *Service) WorkspaceState(ctx context.Context, agentID string) (json.RawM
 // ---------------------------------------------------------------- actors
 
 func (s *Service) actorState(ctx context.Context, agentID string) (actorSnapshot, error) {
-	resp, err := s.cfg.Runtime.Invoke(ctx, agentID, ate.InvokeRequest{Method: http.MethodGet, Path: "/actor/v1/state"})
+	readCtx, cancel := context.WithTimeout(ctx, stateBudget)
+	defer cancel()
+	resp, err := s.cfg.Runtime.Invoke(readCtx, agentID, ate.InvokeRequest{Method: http.MethodGet, Path: "/actor/v1/state"})
 	if err != nil {
 		return actorSnapshot{}, err
 	}
@@ -1126,14 +1203,15 @@ func (s *Service) actorState(ctx context.Context, agentID string) (actorSnapshot
 }
 
 type actorSnapshot struct {
-	SessionID     string  `json:"session_id"`
-	CostUSD       float64 `json:"cost_usd"`
-	Activity      string  `json:"activity"`
-	Settled       bool    `json:"settled"`
-	InboxPending  int     `json:"inbox_pending"`
-	ActiveTools   int     `json:"active_tools"`
-	OutboxPending int     `json:"outbox_pending"`
-	Suspendable   bool    `json:"suspendable"`
+	SessionID         string  `json:"session_id"`
+	CostUSD           float64 `json:"cost_usd"`
+	Activity          string  `json:"activity"`
+	Settled           bool    `json:"settled"`
+	InboxPending      int     `json:"inbox_pending"`
+	ActiveTools       int     `json:"active_tools"`
+	OutboxPending     int     `json:"outbox_pending"`
+	Suspendable       bool    `json:"suspendable"`
+	EvictionRequested bool    `json:"eviction_requested"`
 }
 
 func (s *Service) actorPost(ctx context.Context, agentID, path string, payload any) (int, []byte, error) {
@@ -1151,7 +1229,9 @@ func (s *Service) actorPost(ctx context.Context, agentID, path string, payload a
 }
 
 func (s *Service) abortActor(ctx context.Context, agentID string) error {
-	code, body, err := s.actorPost(ctx, agentID, "/actor/v1/abort", map[string]any{})
+	abortCtx, cancel := context.WithTimeout(ctx, stateBudget)
+	defer cancel()
+	code, body, err := s.actorPost(abortCtx, agentID, "/actor/v1/abort", map[string]any{})
 	if err != nil {
 		return err
 	}

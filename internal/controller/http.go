@@ -19,9 +19,11 @@ import (
 	"github.com/west-david/minion/internal/store"
 )
 
-// Handler is the controller's HTTP surface: a public API for the CLI and UI,
-// and an internal API reachable only by authenticated actors.
-func (s *Service) Handler(static http.Handler) http.Handler {
+// PublicHandler is the operator surface: the CLI, the UI and the probes. It is
+// served on its own listener, which no Service exposes, so an operator reaches
+// it through a port-forward and Kubernetes RBAC on pods/portforward is the
+// authorization.
+func (s *Service) PublicHandler(static http.Handler) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /api/v1/intents", s.submit)
@@ -45,10 +47,23 @@ func (s *Service) Handler(static http.Handler) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
+	if static != nil {
+		mux.Handle("/", static)
+	}
+	return withLogging(mux, s.cfg.Log)
+}
+
+// ActorHandler is the surface an actor may reach, and nothing else. An ATE
+// egress rule matches host and port rather than path, so the operator routes
+// live on a different port instead of behind a narrowing rule.
+func (s *Service) ActorHandler() http.Handler {
+	mux := http.NewServeMux()
+
 	mux.HandleFunc("GET /internal/v1/agents/{id}/workspace", s.authActor(s.internalWorkspace))
 	mux.HandleFunc("GET /internal/v1/agents/{id}/role-bundle", s.authActor(s.internalRoleBundle))
 	mux.HandleFunc("POST /internal/v1/agents/{id}/events", s.authActor(s.internalEvents))
 	mux.HandleFunc("POST /internal/v1/agents/{id}/heartbeat", s.authActor(s.internalHeartbeat))
+	mux.HandleFunc("POST /internal/v1/agents/{id}/recovery", s.authActor(s.internalRecovery))
 	mux.HandleFunc("POST /internal/v1/agents/{id}/artifacts", s.authActor(s.internalArtifactUpload))
 	mux.HandleFunc("POST /internal/v1/agents/{id}/spawn", s.authActor(s.internalSpawn))
 	mux.HandleFunc("POST /internal/v1/agents/{id}/messages", s.authActor(s.internalMessage))
@@ -61,9 +76,6 @@ func (s *Service) Handler(static http.Handler) http.Handler {
 	mux.HandleFunc("GET /internal/v1/agents/{id}/actions", s.authActor(s.internalActions))
 	mux.HandleFunc("GET /internal/v1/artifacts/{id}", s.authArtifact(s.internalArtifact))
 
-	if static != nil {
-		mux.Handle("/", static)
-	}
 	return withLogging(mux, s.cfg.Log)
 }
 
@@ -595,6 +607,26 @@ func (s *Service) internalEvents(w http.ResponseWriter, r *http.Request, ar acto
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"acked": acked})
+}
+
+// internalRecovery requeues every prompt the controller had marked sent. A
+// cold-booted actor asks for it, because the reverts and restarts it survived
+// are the only evidence of turns that never finished.
+func (s *Service) internalRecovery(w http.ResponseWriter, r *http.Request, ar actorRequest) {
+	ids, err := s.cfg.Store.RequeueInFlightPrompts(r.Context(), ar.agent.ID)
+	if err != nil {
+		writeJSONError(w, statusFor(err), err)
+		return
+	}
+	if len(ids) > 0 {
+		if err := s.event(r.Context(), ar.intent.ID, ar.agent.ID, "prompts_requeued", domain.SourceSystem, map[string]any{
+			"request_ids": ids,
+		}); err != nil {
+			writeJSONError(w, statusFor(err), err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"requeued": ids})
 }
 
 func (s *Service) internalHeartbeat(w http.ResponseWriter, r *http.Request, ar actorRequest) {
