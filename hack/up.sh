@@ -140,8 +140,13 @@ CONTROLLER_IMAGE="$(image_ref "${ATE_REGISTRY}/minion/controller" "${TMP}/contro
 ACTOR_IMAGE="$(image_ref "${ATE_REGISTRY}/minion/actor" "${TMP}/actor.json")"
 
 echo "==> controller"
-GIT_AUTHOR_NAME="${MINION_GIT_AUTHOR_NAME:-minion}"
-GIT_AUTHOR_EMAIL="${MINION_GIT_AUTHOR_EMAIL:-minion@localhost}"
+# The publishing identity is the operator's, not the deploy script's: it is
+# required for forge=github and normally lives in the state config
+# ($MINION_STATE/config.json, written through the API). An empty value here
+# leaves the config in charge instead of substituting a placeholder that
+# GitHub can never verify.
+GIT_AUTHOR_NAME="${MINION_GIT_AUTHOR_NAME:-}"
+GIT_AUTHOR_EMAIL="${MINION_GIT_AUTHOR_EMAIL:-}"
 FORGE="${MINION_FORGE:-fixture}"
 ACTOR_CPU="${MINION_ACTOR_CPU_MILLICORES:-2000}"
 ACTOR_MEMORY="${MINION_ACTOR_MEMORY_BYTES:-${DEF_ACTOR_MEMORY}}"

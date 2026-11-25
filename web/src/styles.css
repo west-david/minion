@@ -105,6 +105,8 @@ a:hover { text-decoration: underline; }
   border-bottom: 1px solid var(--line); color: var(--muted);
 }
 .eventlog-bar input { margin-left: auto; width: 28ch; }
+.eventlog-mode { padding: 0 6px; color: var(--muted); border-color: var(--line); }
+.eventlog-mode.current { color: var(--green); border-color: var(--green); }
 .eventlog-scroll { overflow-y: auto; min-height: 0; flex: 1; }
 .event-block { border-bottom: 1px solid transparent; }
 .event {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/west-david/minion/internal/domain"
 	"github.com/west-david/minion/internal/store"
+	"github.com/west-david/minion/internal/userconfig"
 )
 
 // Client talks to a controller.
@@ -163,6 +164,31 @@ func (c *Client) Republish(agentID, headSHA string) (json.RawMessage, error) {
 	return json.RawMessage(out), err
 }
 
+// Config returns the operator's file: settings that outlive a deployment.
+func (c *Client) Config() (userconfig.Config, error) {
+	var cfg userconfig.Config
+	out, err := c.call(http.MethodGet, "/api/v1/config", nil)
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal(out, &cfg); err != nil {
+		return cfg, fmt.Errorf("decode config: %w", err)
+	}
+	return cfg, nil
+}
+
+// SetConfig writes the operator's file and returns it as stored.
+func (c *Client) SetConfig(cfg userconfig.Config) (userconfig.Config, error) {
+	out, err := c.call(http.MethodPut, "/api/v1/config", cfg)
+	if err != nil {
+		return cfg, err
+	}
+	if err := json.Unmarshal(out, &cfg); err != nil {
+		return cfg, fmt.Errorf("decode config: %w", err)
+	}
+	return cfg, nil
+}
+
 // Resolve answers an intervention.
 func (c *Client) Resolve(intentID, interventionID, answer string) error {
 	_, err := c.call(http.MethodPost, "/api/v1/intents/"+intentID+"/resolve", map[string]string{
@@ -299,6 +325,51 @@ func RunSubmit(out io.Writer, c *Client, o SubmitOptions) error {
 		return err
 	}
 	fmt.Fprintf(out, "%s\n%s/intents/%s\n", in.ID, c.Base, in.ID)
+	return nil
+}
+
+// RunConfig prints the operator's file, and with set applies key=value pairs to
+// it. Settings written here live on the state volume and survive redeploys.
+func RunConfig(out io.Writer, c *Client, set []string) error {
+	cfg, err := c.Config()
+	if err != nil {
+		return err
+	}
+	for _, pair := range set {
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			return fmt.Errorf("config: %q is not key=value", pair)
+		}
+		switch key {
+		case "git.author_name":
+			cfg.Git.AuthorName = value
+		case "git.author_email":
+			cfg.Git.AuthorEmail = value
+		case "ticket.required":
+			cfg.Ticket.Required = value == "true"
+		case "ticket.pattern":
+			cfg.Ticket.Pattern = value
+		default:
+			role, isModel := strings.CutPrefix(key, "models.")
+			if !isModel || role == "" {
+				return fmt.Errorf("config: unknown key %q (git.author_name, git.author_email, ticket.required, ticket.pattern, models.<role>)", key)
+			}
+			if cfg.Models == nil {
+				cfg.Models = map[string]string{}
+			}
+			cfg.Models[role] = value
+		}
+	}
+	if len(set) > 0 {
+		if cfg, err = c.SetConfig(cfg); err != nil {
+			return err
+		}
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, string(raw))
 	return nil
 }
 

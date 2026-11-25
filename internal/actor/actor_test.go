@@ -134,6 +134,7 @@ func (f *fakeControl) toolCalls() []string {
 type scriptedOMP struct {
 	mu       sync.Mutex
 	prompts  []string
+	args     []string
 	opened   int
 	resumed  bool
 	session  string
@@ -160,6 +161,9 @@ func (s *scriptedOMP) setDumpTools(names ...string) {
 // launch returns a Launcher wired to a scripted server for one supervisor.
 func (s *scriptedOMP) launch(ctx context.Context) Launcher {
 	return func(_ context.Context, spec ompLaunch) (*omprpc.Client, error) {
+		s.mu.Lock()
+		s.args = append([]string(nil), spec.Args...)
+		s.mu.Unlock()
 		clientRead, serverWrite := io.Pipe()
 		serverRead, clientWrite := io.Pipe()
 		options := []omprpc.Option{omprpc.WithHostTools(spec.Tools...)}
@@ -170,6 +174,23 @@ func (s *scriptedOMP) launch(ctx context.Context) Launcher {
 		}
 		return client, nil
 	}
+}
+
+// launchArgs returns the command line of the last launch attempt.
+func (s *scriptedOMP) launchArgs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.args...)
+}
+
+// flagValue returns the value of a flag in a command line.
+func flagValue(args []string, flag string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag {
+			return args[i+1]
+		}
+	}
+	return ""
 }
 
 func (s *scriptedOMP) serve(r *bufio.Reader, w io.WriteCloser) {
@@ -1025,5 +1046,37 @@ func TestResolveKeyMismatchIsDetected(t *testing.T) {
 	}
 	if err := sup.initRun(context.Background(), domain.RunSpec{AgentID: "ag-b", IntentID: "in", Role: domain.RoleCoder}); err == nil {
 		t.Fatal("init accepted another actor's run")
+	}
+}
+
+// The controller resolves a role's model and carries it in the run spec, so the
+// template's pin is only the fallback the controller could not override.
+func TestRunSpecModelOutranksTheRoleTemplate(t *testing.T) {
+	cases := []struct {
+		name      string
+		specModel string
+		want      string
+	}{
+		{"run spec", "cheap/model", "cheap/model"},
+		{"template when the spec names none", "", "litellm/fireworks/kimi-k3p1-pro"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, role := fixtureBundles(t)
+			control := &fakeControl{workspace: ws, role: role, actions: map[string]ActionState{}}
+			omp := &scriptedOMP{session: "sess-1"}
+			spec := domain.RunSpec{
+				IntentID: "in-1", AgentID: "ag-test", Role: domain.RoleCoder, Depth: 1,
+				Objective: "implement greet", Acceptance: []string{"go test ./... passes"},
+				Repo: "fixture/repo", BaseBranch: "main", Branch: "minion/x/ag-test",
+				Model: tc.specModel, MaxCostUSD: 10, MaxTimeSeconds: 600,
+			}
+			h := newActorHarness(t, t.TempDir(), control, omp, spec)
+			h.init(t)
+			defer h.sup.closeOMP()
+			if got := flagValue(omp.launchArgs(), "--model"); got != tc.want {
+				t.Fatalf("--model = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

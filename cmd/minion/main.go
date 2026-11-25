@@ -31,6 +31,7 @@ import (
 	"github.com/west-david/minion/internal/forge"
 	"github.com/west-david/minion/internal/registry"
 	"github.com/west-david/minion/internal/store"
+	"github.com/west-david/minion/internal/userconfig"
 	registryassets "github.com/west-david/minion/registry"
 	webui "github.com/west-david/minion/web"
 )
@@ -73,6 +74,8 @@ func main() {
 		err = runResume(args)
 	case "republish":
 		err = runRepublish(args)
+	case "config":
+		err = runConfig(args)
 	case "promote":
 		err = runPromote(args)
 	case "workspace":
@@ -113,6 +116,7 @@ func usage(w io.Writer) {
   promote   merge a fixture registry proposal
   workspace show an agent's git position and files
   republish retry a coder's publish with its retained bundle
+  config    show the operator's settings, or set them with key=value pairs
   registry  show the registry commit and files agents run from
 `)
 }
@@ -212,6 +216,14 @@ func runServe(args []string) error {
 	caFile := env("MINION_CA_FILE", "/var/run/ate/ca.pem")
 
 	forgeName := env("MINION_FORGE", "fixture")
+	cfgPath := env("MINION_CONFIG", root+"/config.json")
+	userCfg, err := userconfig.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	// The operator's file wins: a redeploy may set anything it likes in the
+	// environment, but it must not change who publishes commits.
+	gitAuthorName, gitAuthorEmail := userCfg.Identity(env("MINION_GIT_AUTHOR_NAME", ""), env("MINION_GIT_AUTHOR_EMAIL", ""))
 	var (
 		fg  forge.Forge
 		ins forge.Inspector
@@ -222,6 +234,9 @@ func runServe(args []string) error {
 		f := &forge.FixtureForge{Root: fixtureRoot, Mirror: &forge.Mirror{Dir: mirrorDir}}
 		fg, ins = f, f
 	case "github":
+		if gitAuthorName == "" || gitAuthorEmail == "" {
+			return fmt.Errorf("github forge needs a signing identity: set git.author_name and git.author_email in %s (POST /api/v1/config)", cfgPath)
+		}
 		token, err := readSecret(env("MINION_GITHUB_TOKEN_FILE", "/var/run/secrets/minion/github/token"))
 		if err != nil {
 			return fmt.Errorf("github forge: %w", err)
@@ -235,8 +250,8 @@ func runServe(args []string) error {
 		g := &forge.GitHubForge{
 			API: env("MINION_GITHUB_API", ""), Token: token, Mirror: &forge.Mirror{Dir: mirrorDir, Token: token},
 			SigningKeyFile: signingKey,
-			SignName:       env("MINION_GIT_AUTHOR_NAME", ""),
-			SignEmail:      env("MINION_GIT_AUTHOR_EMAIL", ""),
+			SignName:       gitAuthorName,
+			SignEmail:      gitAuthorEmail,
 		}
 		fg, ins = g, g
 	default:
@@ -313,9 +328,11 @@ func runServe(args []string) error {
 		Runtime:        runtime,
 		Verifier:       verifier,
 		ArtifactDir:    artifactDir,
+		UserConfigPath: cfgPath,
 		RegistryRepo:   registryRepo,
 		RegistryBranch: registryBranch,
 		Model:          env("MINION_MODEL", domain.RoleModel),
+		ModelForRole:   userconfig.Models(cfgPath),
 	})
 	if err != nil {
 		return err
@@ -669,6 +686,12 @@ func runRepublish(args []string) error {
 	}
 	fmt.Fprintln(os.Stdout, string(out))
 	return nil
+}
+
+func runConfig(args []string) error {
+	flags := flag.NewFlagSet("config", flag.ExitOnError)
+	_ = flags.Parse(args)
+	return cli.RunConfig(os.Stdout, cli.NewClient(), flags.Args())
 }
 
 func runWorkspace(args []string) error {

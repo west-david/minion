@@ -17,6 +17,7 @@ import (
 	"github.com/west-david/minion/internal/ate"
 	"github.com/west-david/minion/internal/domain"
 	"github.com/west-david/minion/internal/store"
+	"github.com/west-david/minion/internal/userconfig"
 )
 
 // PublicHandler is the operator surface: the CLI, the UI and the probes. It is
@@ -27,6 +28,8 @@ func (s *Service) PublicHandler(static http.Handler) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /api/v1/intents", s.submit)
+	mux.HandleFunc("GET /api/v1/config", s.getConfig)
+	mux.HandleFunc("PUT /api/v1/config", s.putConfig)
 	mux.HandleFunc("GET /api/v1/intents", s.listIntents)
 	mux.HandleFunc("GET /api/v1/intents/{id}", s.getIntent)
 	mux.HandleFunc("GET /api/v1/intents/{id}/events", s.eventStream)
@@ -259,8 +262,32 @@ func annotateAgents(agents []domain.Agent, last map[string]time.Time, reason map
 	}
 }
 
-// republish retries a coder's publish with its retained bundle. It is the
-// human escape hatch for a failure the actor could not cause or fix.
+// getConfig serves the operator's file: the settings that belong to this stack
+// and outlive any deployment.
+func (s *Service) getConfig(w http.ResponseWriter, r *http.Request) {
+	cfg, err := userconfig.Load(s.cfg.UserConfigPath)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+// putConfig replaces the operator's file. A setting written here is what the
+// next actor and the next publish use, with no redeploy.
+func (s *Service) putConfig(w http.ResponseWriter, r *http.Request) {
+	var cfg userconfig.Config
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&cfg); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := userconfig.Save(s.cfg.UserConfigPath, cfg); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
 func (s *Service) republish(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		HeadSHA        string `json:"head_sha"`

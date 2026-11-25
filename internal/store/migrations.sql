@@ -89,6 +89,14 @@ CREATE TABLE IF NOT EXISTS prompts (
     PRIMARY KEY (agent_id, request_id)
 );
 
+-- The snapshot last delivered to a parent. A wake whose snapshot is unchanged
+-- costs no model call, because delivery is keyed on the fingerprint below.
+CREATE TABLE IF NOT EXISTS parent_updates (
+    agent_id    TEXT PRIMARY KEY REFERENCES agents(id),
+    fingerprint TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS actor_outbox_acks (
     agent_id  TEXT NOT NULL REFERENCES agents(id),
     event_uid TEXT NOT NULL,

@@ -392,6 +392,13 @@ func (s *Service) buildRunSpec(ctx context.Context, in domain.Intent, a domain.A
 			model = tpl.Model
 		}
 	}
+	// The operator's file outranks the shipped template: which model a role runs
+	// is cost policy for this stack, and every template pins one.
+	if s.cfg.ModelForRole != nil {
+		if override := s.cfg.ModelForRole(a.Role); override != "" {
+			model = override
+		}
+	}
 	commit := ""
 	if s.cfg.Registry != nil {
 		commit = s.cfg.Registry.Commit()
@@ -512,6 +519,7 @@ func (s *Service) handleCrash(ctx context.Context, in domain.Intent, a domain.Ag
 		if err := s.event(ctx, in.ID, a.ID, "actor_crashed", domain.SourceAttested, nil); err != nil {
 			return err
 		}
+		s.scheduleParentUpdate(in.ID, deref(a.ParentAgentID), "actor_crashed")
 	case crashes == reverts:
 		// Every recorded crash was reverted and the actor crashed again: a
 		// second revert would repeat a failure the platform already reported.
@@ -573,6 +581,7 @@ func (s *Service) openCrashIntervention(ctx context.Context, in domain.Intent, a
 	}); err != nil {
 		return err
 	}
+	s.scheduleParentUpdate(in.ID, deref(a.ParentAgentID), "intervention_opened")
 	return s.event(ctx, in.ID, a.ID, "intervention_opened", domain.SourceSystem, map[string]any{
 		"intervention_id": id, "question": "actor_crashed",
 	})
@@ -709,6 +718,7 @@ func (s *Service) RefreshChecks(ctx context.Context, in domain.Intent, coder dom
 		return err
 	}
 	if CheckGreen(storeChecks) {
+		s.scheduleParentUpdate(in.ID, deref(coder.ParentAgentID), "checks_updated")
 		return s.event(ctx, in.ID, coder.ID, "checks_green", domain.SourceAttested, map[string]any{
 			"head_sha": coder.HeadSHA, "checks": describeChecks(storeChecks),
 		})
@@ -716,6 +726,9 @@ func (s *Service) RefreshChecks(ctx context.Context, in domain.Intent, coder dom
 	if hasPendingCheck(storeChecks) {
 		return nil
 	}
+	// A concluded set is a decision the parent can act on; an in-progress one is
+	// not, which is why the wake sits past the pending guard.
+	s.scheduleParentUpdate(in.ID, deref(coder.ParentAgentID), "checks_updated")
 	// A completed, non-green set is a failure to repair.
 	var failed []store.Check
 	for _, c := range storeChecks {

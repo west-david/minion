@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,10 +17,12 @@ import (
 	"time"
 
 	"github.com/west-david/minion/internal/ate"
+	"github.com/west-david/minion/internal/cli"
 	"github.com/west-david/minion/internal/domain"
 	"github.com/west-david/minion/internal/forge"
 	"github.com/west-david/minion/internal/registry"
 	"github.com/west-david/minion/internal/store"
+	"github.com/west-david/minion/internal/userconfig"
 	registryassets "github.com/west-david/minion/registry"
 )
 
@@ -213,6 +216,17 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	return &harness{svc: svc, store: db, runtime: rt, forge: fx, dir: dir}
+}
+
+// stopTimers cancels every coalescing timer, so a delivery runs only when the
+// test asks for it.
+func (h *harness) stopTimers() {
+	h.svc.notifyMu.Lock()
+	defer h.svc.notifyMu.Unlock()
+	for id, timer := range h.svc.notify {
+		timer.Stop()
+		delete(h.svc.notify, id)
+	}
 }
 
 func (h *harness) submit(t *testing.T) domain.Intent {
@@ -978,5 +992,186 @@ func TestCheckGreenRequiresSuccess(t *testing.T) {
 		if got := CheckGreen(tc.checks); got != tc.want {
 			t.Errorf("%s: CheckGreen = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// A wake that carries a snapshot the parent already has is not a decision.
+func TestParentUpdateIsSkippedWhenTheSnapshotIsUnchanged(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	in := h.submit(t)
+	root := h.startRoot(t, in)
+	if _, err := h.store.AdmitSpawn(ctx, store.SpawnInput{
+		IntentID: in.ID, ParentAgentID: root.ID, ToolCallID: "c1",
+		ChildID: "ag-coder", Role: domain.RoleCoder, Template: domain.RoleCoder,
+		Branch: "minion/x/ag-coder", Objective: "implement greet", Limits: in.Limits,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int {
+		t.Helper()
+		pending, err := h.store.PendingPrompts(ctx, root.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(pending)
+	}
+	for range 2 {
+		h.stopTimers()
+		if err := h.svc.deliverParentUpdate(ctx, in.ID, root.ID); err != nil {
+			t.Fatalf("deliver: %v", err)
+		}
+	}
+	if got := count(); got != 1 {
+		t.Fatalf("pending prompts = %d, want the second delivery skipped", got)
+	}
+	// A state change the parent can act on delivers again.
+	if err := h.store.SetAgentHead(ctx, "ag-coder", "sha-2", "fixture://minion/fixture/repo/pull/2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.deliverParentUpdate(ctx, in.ID, root.ID); err != nil {
+		t.Fatalf("deliver after a head change: %v", err)
+	}
+	if got := count(); got != 2 {
+		t.Fatalf("pending prompts = %d, want a second one for the new head", got)
+	}
+}
+
+// Only a milestone the parent can act on arms a wakeup.
+func TestNonMilestoneEventsDoNotWakeTheParent(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	in := h.submit(t)
+	root := h.startRoot(t, in)
+	h.svc.scheduleParentUpdate(in.ID, root.ID, "agent_activity")
+	if armed := len(h.svc.notify); armed != 0 {
+		t.Fatalf("timers armed = %d, want none for an activity change", armed)
+	}
+	if pending, err := h.store.PendingPrompts(ctx, root.ID); err != nil || len(pending) != 0 {
+		t.Fatalf("pending prompts = %d err=%v, want none", len(pending), err)
+	}
+	h.svc.scheduleParentUpdate(in.ID, root.ID, "result_published")
+	if armed := len(h.svc.notify); armed != 1 {
+		t.Fatalf("timers armed = %d, want one for a published result", armed)
+	}
+	h.stopTimers()
+}
+
+// An in-progress check set is traffic, not a decision; a concluded one is.
+func TestInProgressChecksDoNotWakeTheParent(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	in := h.submit(t)
+	coder, _ := h.seedReviewable(t, in)
+	root := h.rootOf(t, in.ID)
+	if err := h.forge.SetCheck(ctx, in.Repo, coder.HeadSHA, "test", "in_progress", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.RefreshChecks(ctx, in, coder); err != nil {
+		t.Fatalf("refresh checks: %v", err)
+	}
+	if armed := len(h.svc.notify); armed != 0 {
+		t.Fatalf("timers armed = %d, want none while checks are in progress", armed)
+	}
+	if pending, err := h.store.PendingPrompts(ctx, root.ID); err != nil || len(pending) != 0 {
+		t.Fatalf("pending prompts = %d err=%v, want none", len(pending), err)
+	}
+	if err := h.forge.SetCheck(ctx, in.Repo, coder.HeadSHA, "test", "completed", "success", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.RefreshChecks(ctx, in, coder); err != nil {
+		t.Fatalf("refresh concluded checks: %v", err)
+	}
+	if armed := len(h.svc.notify); armed != 1 {
+		t.Fatalf("timers armed = %d, want one for the concluded set", armed)
+	}
+	h.stopTimers()
+	if err := h.svc.deliverParentUpdate(ctx, in.ID, root.ID); err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	pending, err := h.store.PendingPrompts(ctx, root.ID)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending prompts = %d err=%v, want one", len(pending), err)
+	}
+	if !strings.Contains(pending[0].Message, "checks=test") {
+		t.Fatalf("the update does not carry the check set: %q", pending[0].Message)
+	}
+}
+
+// The operator's model for a role outranks the shipped template; a role it
+// does not name keeps the template's model.
+func TestCoordinatorModelComesFromTheOperatorConfig(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	in := h.submit(t)
+	root := h.startRoot(t, in)
+	coder, _ := h.seedReviewable(t, in)
+	h.svc.cfg.ModelForRole = func(role string) string {
+		if role == domain.RoleCoordinator {
+			return "cheap/model"
+		}
+		return ""
+	}
+	spec, err := h.svc.buildRunSpec(ctx, in, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Model != "cheap/model" {
+		t.Fatalf("coordinator model = %q, want the operator's", spec.Model)
+	}
+	spec, err = h.svc.buildRunSpec(ctx, in, coder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Model == "cheap/model" {
+		t.Fatalf("coder inherited the coordinator's model: %q", spec.Model)
+	}
+}
+
+// The operator's path end to end: `minion config models.coordinator=…` writes
+// the file through the API, and the next coordinator run spec carries it.
+func TestConfigCommandSetsTheCoordinatorModel(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	in := h.submit(t)
+	root := h.startRoot(t, in)
+	coder, _ := h.seedReviewable(t, in)
+	h.svc.cfg.UserConfigPath = filepath.Join(h.dir, "config.json")
+	h.svc.cfg.ModelForRole = userconfig.Models(h.svc.cfg.UserConfigPath)
+	server := httptest.NewServer(h.svc.PublicHandler(nil))
+	defer server.Close()
+	client := &cli.Client{Base: server.URL, HTTP: server.Client()}
+
+	var out bytes.Buffer
+	if err := cli.RunConfig(&out, client, []string{"models.coordinator=cheap/model"}); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	if !strings.Contains(out.String(), `"coordinator": "cheap/model"`) {
+		t.Fatalf("config output does not carry the override:\n%s", out.String())
+	}
+	stored, err := userconfig.Load(h.svc.cfg.UserConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Models["coordinator"] != "cheap/model" {
+		t.Fatalf("stored models = %+v", stored.Models)
+	}
+	spec, err := h.svc.buildRunSpec(ctx, in, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Model != "cheap/model" {
+		t.Fatalf("coordinator run spec model = %q, want the file's", spec.Model)
+	}
+	spec, err = h.svc.buildRunSpec(ctx, in, coder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coderTemplate, err := h.svc.cfg.Registry.Template(domain.RoleCoder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Model != coderTemplate.Model {
+		t.Fatalf("coder model = %q, want its template's %q", spec.Model, coderTemplate.Model)
 	}
 }

@@ -36,10 +36,15 @@ type Config struct {
 	ArtifactDir    string
 	RegistryRepo   string
 	RegistryBranch string
+	// UserConfigPath is the operator's file on the state volume. The API reads
+	// and writes it, so a setting survives every redeploy.
+	UserConfigPath string
 	Model          string
 	Now            func() time.Time
 	NewID          func(prefix string) string
 	Log            *log.Logger
+	// ModelForRole returns the model a role runs, falling back to the default.
+	ModelForRole func(role string) string
 }
 
 // Service is the controller's business logic: every state change and every
@@ -646,7 +651,7 @@ func (s *Service) PublishResult(ctx context.Context, callerID string, p PublishR
 			reviewerID = ""
 		}
 	} else {
-		s.scheduleParentUpdate(coder.IntentID, deref(coder.ParentAgentID))
+		s.scheduleParentUpdate(coder.IntentID, deref(coder.ParentAgentID), "result_published")
 	}
 	return json.RawMessage(mustJSON(map[string]any{
 		"pr_url": pr.URL, "pr_number": pr.Number, "draft": pr.Draft,
@@ -875,7 +880,7 @@ func (s *Service) SubmitReview(ctx context.Context, callerID string, p SubmitRev
 		}
 	}
 	if reviewer.ParentAgentID != nil {
-		s.scheduleParentUpdate(in.ID, *reviewer.ParentAgentID)
+		s.scheduleParentUpdate(in.ID, *reviewer.ParentAgentID, "review_submitted")
 	}
 	return json.RawMessage(mustJSON(map[string]any{
 		"recorded": true, "verdict": p.Verdict, "head_sha": head,
@@ -1315,9 +1320,22 @@ func (s *Service) artifactContent(ctx context.Context, agentID, artifactID strin
 
 // ---------------------------------------------------------------- notifications
 
-// scheduleParentUpdate coalesces child outcomes into one parent prompt.
-func (s *Service) scheduleParentUpdate(intentID, parentID string) {
-	if parentID == "" {
+// parentMilestones are the child events a parent can act on. Everything else —
+// activity, prompt results, streaming frames — is not a decision.
+func parentMilestone(eventType string) bool {
+	switch eventType {
+	case "agent_spawned", "result_published", "review_submitted",
+		"checks_updated", "checks_green", "actor_crashed",
+		"publish_rejected", "intervention_opened", "intervention_resolved":
+		return true
+	}
+	return false
+}
+
+// scheduleParentUpdate coalesces the child events a parent can act on into one
+// parent prompt.
+func (s *Service) scheduleParentUpdate(intentID, parentID, eventType string) {
+	if parentID == "" || !parentMilestone(eventType) {
 		return
 	}
 	s.notifyMu.Lock()
@@ -1385,7 +1403,21 @@ func (s *Service) deliverParentUpdate(ctx context.Context, intentID, parentID st
 			sb.WriteString("No open interventions.\n")
 		}
 	}
-	return s.steerQueued(ctx, parentID, "child-update-"+s.cfg.NewID("n"), sb.String())
+	// A wake whose snapshot is unchanged is not a decision: the parent already
+	// carries this state, so delivering it again would only buy a model turn.
+	sum := sha256.Sum256([]byte(sb.String()))
+	fp := hex.EncodeToString(sum[:])
+	if previous, err := s.cfg.Store.ParentUpdateFingerprint(ctx, parentID); err == nil && previous == fp {
+		return nil
+	}
+	requestID := "child-update-" + s.cfg.NewID("n")
+	if err := s.steerQueued(ctx, parentID, requestID, sb.String()); err != nil {
+		return err
+	}
+	if err := s.cfg.Store.SetParentUpdateFingerprint(ctx, parentID, fp); err != nil {
+		s.logf("record parent update fingerprint %s: %v", parentID, err)
+	}
+	return nil
 }
 
 func (s *Service) steerQueued(ctx context.Context, agentID, requestID, message string) error {

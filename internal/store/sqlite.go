@@ -1027,6 +1027,31 @@ func (s *Store) RequeueInFlightPrompts(ctx context.Context, agentID string) ([]s
 	return ids, err
 }
 
+// ParentUpdateFingerprint returns the fingerprint of the snapshot last
+// delivered to a parent, or "" when none has been delivered.
+func (s *Store) ParentUpdateFingerprint(ctx context.Context, agentID string) (string, error) {
+	var fp string
+	err := s.db.QueryRowContext(ctx, `SELECT fingerprint FROM parent_updates WHERE agent_id=?`, agentID).Scan(&fp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: parent update fingerprint: %w", err)
+	}
+	return fp, nil
+}
+
+// SetParentUpdateFingerprint records the snapshot that was just delivered.
+func (s *Store) SetParentUpdateFingerprint(ctx context.Context, agentID, fingerprint string) error {
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO parent_updates (agent_id, fingerprint, updated_at) VALUES (?,?,?)
+			 ON CONFLICT (agent_id) DO UPDATE SET fingerprint=excluded.fingerprint, updated_at=excluded.updated_at`,
+			agentID, fingerprint, ts(now()))
+		return err
+	})
+}
+
 // ---------------------------------------------------------------- interventions
 
 // OpenIntervention records a question for a human.

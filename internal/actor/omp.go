@@ -112,9 +112,12 @@ func (s *Supervisor) tryStartOMP(ctx context.Context, role *roleBundle, tools []
 	if err != nil {
 		return nil, err
 	}
-	model := role.Template.Model
+	// The controller resolved this role's model from the operator's file, the
+	// role template, and the default, in that order; its run spec is what
+	// actually runs the actor.
+	model := s.run.Model
 	if model == "" {
-		model = s.run.Model
+		model = role.Template.Model
 	}
 	if model == "" {
 		model = domain.RoleModel
