@@ -1,0 +1,8 @@
+name: coordinator
+role: coordinator
+model: litellm/fireworks/kimi-k3p1-pro
+thinking: auto
+tools: [read, grep, glob]
+may_spawn: true
+spawnable_by_agent: false
+prompt: prompts/coordinator.md

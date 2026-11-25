@@ -1,0 +1,7 @@
+.git
+.ate
+bin
+web/node_modules
+web/dist/assets
+*.db
+.DS_Store

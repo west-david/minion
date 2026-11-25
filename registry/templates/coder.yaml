@@ -1,0 +1,8 @@
+name: coder
+role: coder
+model: litellm/fireworks/deepseek-v4p1-flash-1017
+thinking: auto
+tools: [read, write, edit, bash, glob, grep, web_search]
+may_spawn: true
+spawnable_by_agent: true
+prompt: prompts/coder.md

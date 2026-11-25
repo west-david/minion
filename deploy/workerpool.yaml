@@ -1,0 +1,22 @@
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: minion-omp
+  namespace: minion-system
+  labels:
+    workload: minion
+spec:
+  replicas: __WORKER_REPLICAS__
+  workerImage: ko://go.ate.dev/substrate/cmd/ateworker-gvisor
+  sandboxClasses:
+  - name: gvisor
+  template:
+    labels:
+      workload: minion
+    resources:
+      requests:
+        cpu: __WORKER_CPU__
+        memory: __WORKER_MEMORY__
+      limits:
+        cpu: __WORKER_CPU__
+        memory: __WORKER_MEMORY__

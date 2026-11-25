@@ -1,0 +1,8 @@
+name: distiller
+role: distiller
+model: litellm/fireworks/kimi-k3p1-pro
+thinking: auto
+tools: [read, write, edit, bash, glob, grep, web_search]
+may_spawn: false
+spawnable_by_agent: false
+prompt: prompts/distiller.md

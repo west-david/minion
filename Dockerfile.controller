@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1
+# CORP_CA_B64 carries the workstation's TLS interception root into the build, so
+# Go and Bun can verify the certificates their module and package fetches
+# receive. It is empty on an untampered network.
+ARG CORP_CA_B64=""
+
+FROM oven/bun:1.4.5 AS web
+ARG CORP_CA_B64
+RUN if [ -n "${CORP_CA_B64}" ]; then \
+      printf '%s' "${CORP_CA_B64}" | base64 -d > /usr/local/share/ca-certificates/corp.crt; \
+      chmod 644 /usr/local/share/ca-certificates/corp.crt; \
+      cat /usr/local/share/ca-certificates/corp.crt >> /etc/ssl/certs/ca-certificates.crt; \
+    fi
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+WORKDIR /src/web
+COPY web/package.json web/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY web/ ./
+RUN bun run build
+
+FROM golang:1.27-bookworm AS build
+ARG CORP_CA_B64
+RUN if [ -n "${CORP_CA_B64}" ]; then \
+      printf '%s' "${CORP_CA_B64}" | base64 -d > /usr/local/share/ca-certificates/corp.crt; \
+      chmod 644 /usr/local/share/ca-certificates/corp.crt; \
+      cat /usr/local/share/ca-certificates/corp.crt >> /etc/ssl/certs/ca-certificates.crt; \
+    fi
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+COPY --from=web /src/web/dist ./web/dist
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/minion ./cmd/minion
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates openssh-client \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/minion /usr/local/bin/minion
+ENV HOME=/var/lib/minion
+ENTRYPOINT ["/usr/local/bin/minion"]

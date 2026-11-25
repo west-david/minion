@@ -1,0 +1,192 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: minion-controller
+  namespace: minion-system
+spec:
+  type: ClusterIP
+  selector:
+    app: minion-controller
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minion-controller
+  namespace: minion-system
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: minion-controller
+  template:
+    metadata:
+      labels:
+        app: minion-controller
+    spec:
+      serviceAccountName: minion-controller
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 0
+      containers:
+      - name: controller
+        image: __CONTROLLER_IMAGE__
+        imagePullPolicy: IfNotPresent
+        args: ["serve"]
+        env:
+        - name: MINION_ATESPACE
+          value: minion
+        - name: MINION_ACTOR_IMAGE
+          value: __ACTOR_IMAGE__
+        - name: MINION_ACTOR_CPU_MILLICORES
+          value: "__ACTOR_CPU__"
+        - name: MINION_ACTOR_MEMORY_BYTES
+          value: "__ACTOR_MEMORY__"
+        - name: MINION_FORGE
+          value: __FORGE__
+        - name: MINION_REGISTRY_REPO
+          value: __REGISTRY_REPO__
+        - name: MINION_DB
+          value: /var/lib/minion/minion.db
+        - name: MINION_STATE
+          value: /var/lib/minion
+        - name: MINION_ATE_API
+          value: api.ate-system.svc:443
+        - name: MINION_CA_FILE
+          value: /var/run/ate/ca.pem
+        - name: MINION_TOKEN_FILE
+          value: /var/run/secrets/minion/api-token
+        - name: MINION_ROUTER_URL
+          value: https://atenet-router.ate-system.svc:443
+        - name: MINION_ROUTER_CERT
+          value: /var/run/router-client/credential-bundle.pem
+        - name: MINION_ROUTER_CA
+          value: /var/run/router-client/router-ca.pem
+        - name: MINION_CONTROL_URL
+          value: http://minion-controller.minion-system.svc.cluster.local:8080
+        - name: MINION_CONTROL_HOST
+          value: minion-controller.minion-system.svc.cluster.local:8080
+        - name: MINION_CONTROL_AUDIENCE
+          value: https://minion.local/control
+        - name: MINION_IDP_ISSUER
+          value: https://idp.ate-system.svc
+        - name: MINION_ACTOR_AUTH
+          value: oidc
+        - name: MINION_LITELLM_HOST
+          value: litellm-proxy.p.shared.int
+        - name: MINION_LITELLM_BASE_URL
+          value: https://litellm-proxy.p.shared.int/v1
+        - name: MINION_LITELLM_SECRET
+          value: ate-secret://k8s.io/default/minion-system/minion-litellm/token
+        - name: MINION_GITHUB_TOKEN_FILE
+          value: /var/run/secrets/minion/github/token
+        - name: MINION_SIGNING_KEY_FILE
+          value: /var/run/secrets/minion/signing/key
+        - name: MINION_GIT_AUTHOR_NAME
+          value: __GIT_AUTHOR_NAME__
+        - name: MINION_GIT_AUTHOR_EMAIL
+          value: __GIT_AUTHOR_EMAIL__
+        - name: HOME
+          value: /var/lib/minion
+        ports:
+        - name: http
+          containerPort: 8080
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 20
+          periodSeconds: 20
+        resources:
+          requests:
+            cpu: 500m
+            memory: 512Mi
+          limits:
+            cpu: "2"
+            memory: 2Gi
+        volumeMounts:
+        - name: state
+          mountPath: /var/lib/minion
+        - name: ate-ca
+          mountPath: /var/run/ate
+          readOnly: true
+        - name: api-token
+          mountPath: /var/run/secrets/minion
+          readOnly: true
+        - name: router-client
+          mountPath: /var/run/router-client
+          readOnly: true
+        - name: github
+          mountPath: /var/run/secrets/minion/github
+          readOnly: true
+        - name: signing
+          mountPath: /var/run/secrets/minion/signing
+          readOnly: true
+        - name: corp-ca
+          mountPath: /etc/ssl/certs/ca-certificates.crt
+          subPath: ca-certificates.crt
+          readOnly: true
+      volumes:
+      - name: state
+        persistentVolumeClaim:
+          claimName: minion-state
+      - name: ate-ca
+        projected:
+          sources:
+          - clusterTrustBundle:
+              signerName: servicedns.podcert.ate.dev/identity
+              labelSelector:
+                matchLabels:
+                  podcert.ate.dev/canarying: live
+              path: ca.pem
+      - name: api-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              audience: api.ate-system.svc
+              expirationSeconds: 3600
+              path: api-token
+      - name: router-client
+        projected:
+          sources:
+          - podCertificate:
+              signerName: podidentity.podcert.ate.dev/identity
+              keyType: ECDSAP256
+              credentialBundlePath: credential-bundle.pem
+          - clusterTrustBundle:
+              signerName: servicedns.podcert.ate.dev/identity
+              labelSelector:
+                matchLabels:
+                  podcert.ate.dev/canarying: live
+              path: router-ca.pem
+      - name: github
+        secret:
+          secretName: minion-github
+          optional: true
+          items:
+          - key: token
+            path: token
+      - name: signing
+        secret:
+          secretName: minion-signing
+          optional: true
+          defaultMode: 0400
+          items:
+          - key: key
+            path: key
+      - name: corp-ca
+        secret:
+          secretName: minion-corp-ca
+          items:
+          - key: ca-certificates.crt
+            path: ca-certificates.crt

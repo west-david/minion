@@ -1,0 +1,8 @@
+name: reviewer
+role: reviewer
+model: litellm/fireworks/kimi-k3p1-pro
+thinking: auto
+tools: [read, bash, glob, grep]
+may_spawn: false
+spawnable_by_agent: false
+prompt: prompts/reviewer.md
