@@ -413,7 +413,7 @@ export default function App() {
 
       <section className="console">
         {state.snapshot !== null ? (
-          <EventLog events={state.events} />
+          <EventLog events={state.events} onSelectAgent={setSelectedId} />
         ) : (
           <p className="empty">select an intent to watch its durable event log</p>
         )}

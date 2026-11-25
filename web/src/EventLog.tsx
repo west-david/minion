@@ -2,24 +2,34 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Event } from "./api";
 import { shortId } from "./api";
 
-const PREVIEW_CHARS = 160;
-
 function clock(iso: string): string {
   const parsed = Date.parse(iso);
   if (Number.isNaN(parsed)) return "--:--:--";
   return new Date(parsed).toISOString().slice(11, 19);
 }
 
-function summarize(payload: unknown): string {
+function render(payload: unknown): string {
   if (payload === null || payload === undefined) return "";
-  const text = typeof payload === "string" ? payload : JSON.stringify(payload);
-  return text.replace(/\s+/g, " ").slice(0, PREVIEW_CHARS);
+  if (typeof payload === "string") {
+    try {
+      return JSON.stringify(JSON.parse(payload), null, 2);
+    } catch {
+      return payload;
+    }
+  }
+  return JSON.stringify(payload, null, 2);
 }
 
-type Props = { events: Event[] };
+type Props = {
+  events: Event[];
+  onSelectAgent: (agentId: string) => void;
+};
 
-export default function EventLog({ events }: Props) {
+// Each row is one event. A click opens its full payload; the agent column is a
+// button that selects that agent, so the evidence pane follows the log.
+export default function EventLog({ events, onSelectAgent }: Props) {
   const [filter, setFilter] = useState("");
+  const [expanded, setExpanded] = useState<number | null>(null);
   const scroller = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
 
@@ -61,15 +71,41 @@ export default function EventLog({ events }: Props) {
           </p>
         ) : (
           visible.map((event) => {
-            const preview = summarize(event.payload);
+            const open = expanded === event.id;
             return (
-              <div className="event" key={event.id}>
-                <span className="event-time">{clock(event.created_at)}</span>
-                <span className="event-agent">{shortId(event.agent_id)}</span>
-                <span className={`event-type quality-${event.source_quality}`}>{event.type}</span>
-                <span className="event-payload" title={preview}>
-                  {preview}
-                </span>
+              <div key={event.id} className="event-block">
+                <div
+                  className={`event${open ? " event-open" : ""}`}
+                  onClick={() => setExpanded(open ? null : event.id)}
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={open}
+                  onKeyDown={(keyEvent) => {
+                    if (keyEvent.key === "Enter" || keyEvent.key === " ") {
+                      keyEvent.preventDefault();
+                      setExpanded(open ? null : event.id);
+                    }
+                  }}
+                >
+                  <span className="event-time">{clock(event.created_at)}</span>
+                  {event.agent_id === "" ? (
+                    <span className="event-agent">—</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="event-agent event-agent-link"
+                      onClick={(clickEvent) => {
+                        clickEvent.stopPropagation();
+                        onSelectAgent(event.agent_id);
+                      }}
+                      title={`select agent ${event.agent_id}`}
+                    >
+                      {shortId(event.agent_id)}
+                    </button>
+                  )}
+                  <span className={`event-type quality-${event.source_quality}`}>{event.type}</span>
+                  <span className={`event-payload${open ? " event-payload-open" : ""}`}>{render(event.payload)}</span>
+                </div>
               </div>
             );
           })

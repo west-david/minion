@@ -3,9 +3,9 @@ import type { Agent } from "./api";
 import { shortId } from "./api";
 
 const COL_W = 200;
-const ROW_H = 58;
+const ROW_H = 72;
 const NODE_W = 168;
-const NODE_H = 32;
+const NODE_H = 46;
 const PAD = 22;
 
 export type LineageTone = "ok" | "wait" | "fail" | "idle";
@@ -114,6 +114,20 @@ type Props = {
   onSelect: (agentId: string) => void;
 };
 
+// nodeStatus is the second line of a node: what the agent is doing right now,
+// or why it is not doing anything.
+export function nodeStatus(agent: Agent): string {
+  if (agent.waiting_for) return `queued: ${agent.waiting_for}`;
+  if (agent.phase === "crashed") return "crashed";
+  if (agent.phase === "deleted") return "deleted";
+  if (agent.activity === "executing" || agent.activity === "thinking") return agent.activity;
+  if (agent.activity === "waiting_for_input") return "waiting for input";
+  if (agent.activity === "blocked") return "blocked";
+  if (agent.activity === "limits_exceeded") return "limits exceeded";
+  if (agent.activity === "completed") return "completed";
+  return `${agent.phase} · ${agent.activity}`;
+}
+
 export default function Lineage({ agents, selectedId, onSelect }: Props) {
   const layout = useMemo(() => layoutLineage(agents), [agents]);
   const positions = useMemo(() => new Map(layout.nodes.map((node) => [node.id, node])), [layout]);
@@ -164,8 +178,11 @@ export default function Lineage({ agents, selectedId, onSelect }: Props) {
           >
             <title>{node.agent.objective}</title>
             <rect x={node.x} y={node.y} width={node.w} height={node.h} />
-            <text x={node.x + 8} y={node.y + 20}>
+            <text x={node.x + 8} y={node.y + 18}>
               {node.agent.role} · {shortId(node.id)}
+            </text>
+            <text className="node-status" x={node.x + 8} y={node.y + 34}>
+              {nodeStatus(node.agent)}
             </text>
           </g>
         );

@@ -27,7 +27,7 @@ function describeState(agent: Agent): string {
   if (agent.phase === "suspended") return "stopped (suspended)";
   if (agent.activity === "executing" || agent.activity === "thinking") return "working";
   if (agent.activity === "completed") return "finished its work";
-  if (agent.activity === "idle") return "idle";
+  if (agent.activity === "idle") return "between turns";
   return agent.activity;
 }
 
