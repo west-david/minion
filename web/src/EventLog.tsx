@@ -2,22 +2,91 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Event } from "./api";
 import { shortId } from "./api";
 
-function clock(iso: string): string {
-  const parsed = Date.parse(iso);
-  if (Number.isNaN(parsed)) return "--:--:--";
-  return new Date(parsed).toISOString().slice(11, 19);
-}
-
-function render(payload: unknown): string {
-  if (payload === null || payload === undefined) return "";
-  if (typeof payload === "string") {
+function payload(event: Event): Record<string, unknown> {
+  const raw = event.payload;
+  if (raw === null || raw === undefined) return {};
+  if (typeof raw === "string") {
     try {
-      return JSON.stringify(JSON.parse(payload), null, 2);
+      const parsed = JSON.parse(raw);
+      return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
     } catch {
-      return payload;
+      return {};
     }
   }
-  return JSON.stringify(payload, null, 2);
+  return typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+}
+
+function field(p: Record<string, unknown>, ...names: string[]): string {
+  for (const name of names) {
+    const value = p[name];
+    if (typeof value === "string" && value !== "") return value;
+    if (typeof value === "number") return String(value);
+  }
+  return "";
+}
+
+function short(sha: string): string {
+  return sha.length > 8 ? sha.slice(0, 8) : sha;
+}
+
+function clip(text: string, limit: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
+}
+
+// summarize turns an event into the one line an operator needs: what happened,
+// to whom, with the value that matters. Raw JSON is one click away.
+export function summarize(event: Event): string {
+  const p = payload(event);
+  switch (event.type) {
+    case "agent_spawned":
+      return `${field(p, "role") || "agent"} ${shortId(field(p, "parent_agent_id"))} → ${clip(field(p, "objective"), 80)}`;
+    case "agent_started":
+      return "actor started";
+    case "agent_queued":
+      return `queued: ${field(p, "reason")}${field(p, "detail") ? ` (${clip(field(p, "detail"), 60)})` : ""}`;
+    case "agent_steered":
+      return `steered: ${clip(field(p, "message"), 80)}`;
+    case "agent_activity":
+      return `activity: ${field(p, "activity")}`;
+    case "result_published":
+      return `PR ${field(p, "pr_url") || "#" + field(p, "pr_number")} head ${short(field(p, "head_sha"))} · ${clip(field(p, "title"), 60)}`;
+    case "publish_rejected":
+      return `publish rejected at ${short(field(p, "head_sha"))}: ${clip(field(p, "error"), 70)}`;
+    case "review_submitted":
+      return `review ${field(p, "verdict")} · ${clip(field(p, "summary"), 70)}`;
+    case "checks_updated":
+    case "checks":
+      return `${field(p, "name") || "checks"} = ${field(p, "conclusion") || field(p, "status")}`;
+    case "checks_green":
+      return "checks green";
+    case "checks_not_configured":
+      return "no checks configured for this head";
+    case "intervention_opened":
+      return `decision needed: ${clip(field(p, "question"), 80)}`;
+    case "intervention_resolved":
+      return `answered: ${clip(field(p, "answer"), 80)}`;
+    case "policy_decided":
+      return `${field(p, "tool")} ${field(p, "decision")}: ${field(p, "code")} ${clip(field(p, "reason"), 60)}`;
+    case "ci_repair_requested":
+      return `CI repair ${field(p, "round")} requested`;
+    case "actor_crashed":
+      return `actor crashed: ${clip(field(p, "error"), 70)}`;
+    case "intent_started":
+      return "intent started";
+    case "intent_ready":
+      return "intent ready";
+    case "intent_failed":
+      return `intent failed: ${clip(field(p, "reason"), 80)}`;
+    case "distiller_created":
+      return "distiller created";
+    case "prompt_result":
+      return `prompt ${field(p, "status")}${field(p, "request_id") ? ` · ${shortId(field(p, "request_id"))}` : ""}`;
+    case "publish_evolution":
+      return "registry proposal opened";
+    default:
+      return clip(JSON.stringify(p), 120);
+  }
 }
 
 type Props = {
@@ -25,21 +94,30 @@ type Props = {
   onSelectAgent: (agentId: string) => void;
 };
 
-// Each row is one event. A click opens its full payload; the agent column is a
-// button that selects that agent, so the evidence pane follows the log.
+// Each row is one event: a readable summary, click for the full payload, and a
+// click on the agent selects it in the evidence pane.
 export default function EventLog({ events, onSelectAgent }: Props) {
   const [filter, setFilter] = useState("");
+  const [all, setAll] = useState(false);
   const [expanded, setExpanded] = useState<number | null>(null);
   const scroller = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
 
   const visible = useMemo(() => {
     const needle = filter.trim().toLowerCase();
-    if (needle === "") return events;
-    return events.filter(
-      (event) => event.type.toLowerCase().includes(needle) || event.agent_id.toLowerCase().includes(needle),
-    );
-  }, [events, filter]);
+    return events.filter((event) => {
+      // Transport frames are how the actor talks to its runtime, not what the
+      // run did: hidden unless the operator asks for the raw firehose.
+      const transport = event.type.startsWith("omp.") || event.type === "agent_activity";
+      if (!all && transport) return false;
+      if (needle === "") return true;
+      return (
+        event.type.toLowerCase().includes(needle) ||
+        event.agent_id.toLowerCase().includes(needle) ||
+        summarize(event).toLowerCase().includes(needle)
+      );
+    });
+  }, [events, filter, all]);
 
   useEffect(() => {
     const element = scroller.current;
@@ -50,11 +128,14 @@ export default function EventLog({ events, onSelectAgent }: Props) {
     <div className="eventlog">
       <div className="eventlog-bar">
         <span>events · {visible.length}</span>
+        <button type="button" onClick={() => setAll(!all)} aria-pressed={all}>
+          {all ? "all events" : "key events"}
+        </button>
         <input
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
-          placeholder="filter type or agent"
-          aria-label="filter events by type or agent"
+          placeholder="filter type, agent or text"
+          aria-label="filter events by type, agent or text"
         />
       </div>
       <div
@@ -87,7 +168,12 @@ export default function EventLog({ events, onSelectAgent }: Props) {
                     }
                   }}
                 >
-                  <span className="event-time">{clock(event.created_at)}</span>
+                  <span className="event-time">
+                    {(() => {
+                      const at = Date.parse(event.created_at);
+                      return Number.isNaN(at) ? "--:--:--" : new Date(at).toLocaleTimeString([], { hour12: false });
+                    })()}
+                  </span>
                   {event.agent_id === "" ? (
                     <span className="event-agent">—</span>
                   ) : (
@@ -103,8 +189,14 @@ export default function EventLog({ events, onSelectAgent }: Props) {
                       {shortId(event.agent_id)}
                     </button>
                   )}
-                  <span className={`event-type quality-${event.source_quality}`}>{event.type}</span>
-                  <span className={`event-payload${open ? " event-payload-open" : ""}`}>{render(event.payload)}</span>
+                  <span className={`event-type quality-${event.source_quality}`}>
+                    {event.type.replace(/^omp\./, "")}
+                  </span>
+                  {open ? (
+                    <pre className="event-payload-open">{JSON.stringify(payload(event), null, 2)}</pre>
+                  ) : (
+                    <span className="event-payload">{summarize(event)}</span>
+                  )}
                 </div>
               </div>
             );
