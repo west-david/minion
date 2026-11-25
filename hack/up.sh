@@ -91,16 +91,21 @@ kubectl -n minion-system create secret generic minion-signing \
 echo "    minion-signing written"
 
 echo "==> worker pool"
-# A kind node gets whatever the Docker VM has. Capacity comes from a worker
-# pod's limits (the worker reads its own cgroup ceiling), while the node
-# schedules on requests, so requests stay below limits: two 4 GiB workers fit a
-# node that could only hold one at full request. Everything is an explicit
-# override for a bigger machine.
+# A worker multiplexes actors: the scheduler places another one while the
+# worker's free CPU and memory still cover the actor's limits, so concurrency
+# per worker is floor(limits / actor limits). The worker reports its own cgroup
+# limit less a 64 MiB reserve as capacity, while the node schedules on
+# requests, so requests sit below limits.
+#
+# Small node (a kind node gets the Docker VM): one 6500m / 6400Mi worker hosts
+# three 2000m / 2Gi actors, which covers a coordinator, a coder and a reviewer
+# at once on an 8 GiB machine. Bigger machines get two 4 CPU / 8 GiB workers.
+# Every value is an explicit override.
 NODE_MEMORY_KI="$(kubectl get node kind-control-plane -o jsonpath='{.status.allocatable.memory}' 2>/dev/null | tr -d 'Ki')"
 if [[ -n "${NODE_MEMORY_KI}" && "${NODE_MEMORY_KI}" -lt 12582912 ]]; then
-  DEF_REPLICAS=2
-  DEF_WORKER_CPU=3; DEF_WORKER_MEMORY=4Gi
-  DEF_WORKER_CPU_REQUEST=2; DEF_WORKER_MEMORY_REQUEST=2500Mi
+  DEF_REPLICAS=1
+  DEF_WORKER_CPU=6500m; DEF_WORKER_MEMORY=6400Mi
+  DEF_WORKER_CPU_REQUEST=4000m; DEF_WORKER_MEMORY_REQUEST=4000Mi
   DEF_ACTOR_MEMORY=2Gi
 else
   DEF_REPLICAS=2
