@@ -514,21 +514,52 @@ func runUI(args []string) error {
 	// only way in, and it is authorized by Kubernetes RBAC.
 	cmd := exec.CommandContext(ctx, "kubectl", "port-forward", "-n", *namespace, *deployment, fmt.Sprintf("%d:8080", *port))
 	cmd.Stdout = io.Discard
-	cmd.Stderr = os.Stderr
+	var errs bytes.Buffer
+	cmd.Stderr = &errs
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("kubectl port-forward: %w", err)
 	}
-	for range 100 {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", *port), 200*time.Millisecond)
-		if err == nil {
+	// Wait for the local port, or for kubectl to give up. A forward that dies
+	// must fail here rather than hand out a URL nothing answers on.
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", *port), 200*time.Millisecond); err == nil {
 			conn.Close()
 			break
+		}
+		select {
+		case err := <-exited:
+			return forwardError(err, errs.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			stop()
+			return fmt.Errorf("kubectl port-forward: local port %d never opened: %s", *port, strings.TrimSpace(errs.String()))
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	fmt.Fprintln(os.Stdout, url)
-	_ = cmd.Wait()
+	// The forward serves until interrupted; ending on its own is a failure.
+	if err := <-exited; ctx.Err() == nil {
+		return forwardError(err, errs.String())
+	}
 	return nil
+}
+
+// forwardError explains a forward that ended without being asked to.
+func forwardError(err error, stderr string) error {
+	detail := strings.TrimSpace(stderr)
+	switch {
+	case err != nil && detail != "":
+		return fmt.Errorf("kubectl port-forward: %w: %s", err, detail)
+	case err != nil:
+		return fmt.Errorf("kubectl port-forward: %w", err)
+	case detail != "":
+		return fmt.Errorf("kubectl port-forward exited: %s", detail)
+	}
+	return errors.New("kubectl port-forward exited without an error")
 }
 
 // ---------------------------------------------------------------- commands
