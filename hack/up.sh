@@ -91,21 +91,32 @@ kubectl -n minion-system create secret generic minion-signing \
 echo "    minion-signing written"
 
 echo "==> worker pool"
-# A kind node gets whatever the Docker VM has. A 4 CPU / 8 GiB worker
-# and 2 CPU / 4 GiB actor need a node with about 20 GiB; below 12 GiB the stack
-# would never schedule, so the defaults follow the node. Every value is an
-# explicit override for a bigger machine.
+# A kind node gets whatever the Docker VM has. Capacity comes from a worker
+# pod's limits (the worker reads its own cgroup ceiling), while the node
+# schedules on requests, so requests stay below limits: two 4 GiB workers fit a
+# node that could only hold one at full request. Everything is an explicit
+# override for a bigger machine.
 NODE_MEMORY_KI="$(kubectl get node kind-control-plane -o jsonpath='{.status.allocatable.memory}' 2>/dev/null | tr -d 'Ki')"
 if [[ -n "${NODE_MEMORY_KI}" && "${NODE_MEMORY_KI}" -lt 12582912 ]]; then
-  DEF_REPLICAS=1; DEF_WORKER_CPU=3; DEF_WORKER_MEMORY=4Gi; DEF_ACTOR_MEMORY=2Gi
+  DEF_REPLICAS=2
+  DEF_WORKER_CPU=3; DEF_WORKER_MEMORY=4Gi
+  DEF_WORKER_CPU_REQUEST=2; DEF_WORKER_MEMORY_REQUEST=2500Mi
+  DEF_ACTOR_MEMORY=2Gi
 else
-  DEF_REPLICAS=2; DEF_WORKER_CPU=4; DEF_WORKER_MEMORY=8Gi; DEF_ACTOR_MEMORY=4Gi
+  DEF_REPLICAS=2
+  DEF_WORKER_CPU=4; DEF_WORKER_MEMORY=8Gi
+  DEF_WORKER_CPU_REQUEST=4; DEF_WORKER_MEMORY_REQUEST=8Gi
+  DEF_ACTOR_MEMORY=4Gi
 fi
 WORKER_REPLICAS="${MINION_WORKER_REPLICAS:-${DEF_REPLICAS}}"
 WORKER_CPU="${MINION_WORKER_CPU:-${DEF_WORKER_CPU}}"
 WORKER_MEMORY="${MINION_WORKER_MEMORY:-${DEF_WORKER_MEMORY}}"
+WORKER_CPU_REQUEST="${MINION_WORKER_CPU_REQUEST:-${DEF_WORKER_CPU_REQUEST}}"
+WORKER_MEMORY_REQUEST="${MINION_WORKER_MEMORY_REQUEST:-${DEF_WORKER_MEMORY_REQUEST}}"
 TMP_POOL="$(mktemp)"
 sed -e "s|__WORKER_REPLICAS__|${WORKER_REPLICAS}|g" \
+    -e "s|__WORKER_CPU_REQUEST__|${WORKER_CPU_REQUEST}|g" \
+    -e "s|__WORKER_MEMORY_REQUEST__|${WORKER_MEMORY_REQUEST}|g" \
     -e "s|__WORKER_CPU__|${WORKER_CPU}|g" \
     -e "s|__WORKER_MEMORY__|${WORKER_MEMORY}|g" \
     "${ROOT}/deploy/workerpool.yaml" >"${TMP_POOL}"

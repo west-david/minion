@@ -15,8 +15,8 @@ spec:
       workload: minion
     resources:
       requests:
-        cpu: __WORKER_CPU__
-        memory: __WORKER_MEMORY__
+        cpu: __WORKER_CPU_REQUEST__
+        memory: __WORKER_MEMORY_REQUEST__
       limits:
         cpu: __WORKER_CPU__
         memory: __WORKER_MEMORY__
