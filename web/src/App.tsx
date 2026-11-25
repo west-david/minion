@@ -350,6 +350,7 @@ export default function App() {
       </nav>
 
       <section className="stage">
+        <InterventionInbox interventions={interventions} onResolve={handleResolve} />
         {state.route.kind === "list" ? (
           state.intents.length === 0 ? (
             <p className="empty">
@@ -417,8 +418,6 @@ export default function App() {
           <p className="empty">select an intent to watch its durable event log</p>
         )}
       </section>
-
-      <InterventionInbox interventions={interventions} onResolve={handleResolve} />
     </div>
   );
 }
