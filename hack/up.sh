@@ -97,16 +97,17 @@ echo "==> worker pool"
 # limit less a 64 MiB reserve as capacity, while the node schedules on
 # requests, so requests sit below limits.
 #
-# Small node (a kind node gets the Docker VM): one 6500m / 6400Mi worker hosts
-# three 2000m / 2Gi actors, which covers a coordinator, a coder and a reviewer
-# at once on an 8 GiB machine. Bigger machines get two 4 CPU / 8 GiB workers.
-# Every value is an explicit override.
+# Small node (a kind node gets the Docker VM): one 6500m / 6300Mi worker hosts
+# two 2000m / 3Gi actors. A coder building a Go repository is killed at a 2 GiB
+# sandbox limit, so the actor limit has to cover a compile; three actors do not
+# fit three gigabytes each on an 8 GiB machine. Bigger machines get two
+# 4 CPU / 8 GiB workers. Every value is an explicit override.
 NODE_MEMORY_KI="$(kubectl get node kind-control-plane -o jsonpath='{.status.allocatable.memory}' 2>/dev/null | tr -d 'Ki')"
 if [[ -n "${NODE_MEMORY_KI}" && "${NODE_MEMORY_KI}" -lt 12582912 ]]; then
   DEF_REPLICAS=1
-  DEF_WORKER_CPU=6500m; DEF_WORKER_MEMORY=6400Mi
+  DEF_WORKER_CPU=6500m; DEF_WORKER_MEMORY=6300Mi
   DEF_WORKER_CPU_REQUEST=4000m; DEF_WORKER_MEMORY_REQUEST=4000Mi
-  DEF_ACTOR_MEMORY=2Gi
+  DEF_ACTOR_MEMORY=3Gi
 else
   DEF_REPLICAS=2
   DEF_WORKER_CPU=4; DEF_WORKER_MEMORY=8Gi
