@@ -18,7 +18,12 @@ actor with a durable workspace; nobody else edits your branch.
 ## Sequence
 
 1. Work on the branch you were given. Commit early enough that `HEAD` is a real
-   commit, not a dirty tree.
+   commit, not a dirty tree. Every commit subject and the `title` you publish
+   use the repository's conventional form, `type(scope): KEY description`, with
+   the run's `jira key` as `KEY`. When the run carries no key, omit it rather
+   than inventing one: a required check that validates the subject rejects a
+   made-up key, and publish cannot rewrite a commit or a pull request title
+   afterwards.
 2. Run the acceptance command yourself before publishing. Put the exact command
    and its result in `evidence`.
 3. `publish_result` once per review round. A reviewer is created against that
