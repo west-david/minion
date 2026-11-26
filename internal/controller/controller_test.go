@@ -1098,6 +1098,38 @@ func TestInProgressChecksDoNotWakeTheParent(t *testing.T) {
 	}
 }
 
+// A ready intent's gates held at the head they were read at. Polling its checks
+// afterwards spends forge calls and logs a line per head per tick.
+func TestReadyIntentDoesNotPollChecks(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	in := h.submit(t)
+	coder, _ := h.seedReviewable(t, in)
+	if err := h.forge.SetCheck(ctx, in.Repo, coder.HeadSHA, "test", "completed", "success", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	stale := []store.Check{{Repo: in.Repo, HeadSHA: coder.HeadSHA, Name: "stale", Status: "completed", Conclusion: "failure"}}
+	if err := h.store.PutChecks(ctx, in.Repo, coder.HeadSHA, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.SetIntentPhase(ctx, in.ID, domain.IntentReady, "every gate holds"); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.pollAllChecks(ctx)
+	if got, err := h.store.Checks(ctx, in.Repo, coder.HeadSHA); err != nil || len(got) != 1 || got[0].Name != "stale" {
+		t.Fatalf("checks after polling a ready intent = %+v err=%v, want the stored set untouched", got, err)
+	}
+	// A running intent is still polled.
+	if err := h.store.SetIntentPhase(ctx, in.ID, domain.IntentRunning, ""); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.pollAllChecks(ctx)
+	if got, err := h.store.Checks(ctx, in.Repo, coder.HeadSHA); err != nil || len(got) != 1 || got[0].Name != "test" {
+		t.Fatalf("checks after polling a running intent = %+v err=%v, want the forge's set", got, err)
+	}
+	h.stopTimers()
+}
+
 // The operator's model for a role outranks the shipped template; a role it
 // does not name keeps the template's model.
 func TestCoordinatorModelComesFromTheOperatorConfig(t *testing.T) {

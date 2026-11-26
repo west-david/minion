@@ -667,7 +667,10 @@ func (s *Service) pollAllChecks(ctx context.Context) {
 		return
 	}
 	for _, in := range intents {
-		if in.Phase != domain.IntentQueued && in.Phase != domain.IntentRunning && in.Phase != domain.IntentReady {
+		// Ready is terminal: its gates held at the head they were read at, and
+		// nothing later un-readies them. Polling past that point only buys forge
+		// calls and a log line per head per tick.
+		if in.Phase != domain.IntentQueued && in.Phase != domain.IntentRunning {
 			continue
 		}
 		agents, err := s.cfg.Store.AgentsByIntent(ctx, in.ID)
