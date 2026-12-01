@@ -1,11 +1,18 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/west-david/minion/internal/domain"
 )
 
 // An eviction is a platform capture, not a shutdown: SIGTERM must leave the
@@ -175,4 +182,115 @@ func envValue(t *testing.T, deployment, name string) string {
 	}
 	t.Fatalf("the Deployment sets no %s", name)
 	return ""
+}
+
+func TestRunListJSONFlag(t *testing.T) {
+	want := []domain.Intent{{
+		ID:         "in_1",
+		Objective:  "Ship the change",
+		Repo:       "acme/repo",
+		BaseBranch: "main",
+		Acceptance: []string{"tests pass"},
+		Limits: domain.Limits{
+			MaxAgents:   2,
+			MaxDepth:    1,
+			MaxCostUSD:  3.5,
+			Deadline:    time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC),
+			MaxCIRepair: 1,
+		},
+		Phase:     domain.IntentRunning,
+		CostUSD:   1.25,
+		CreatedAt: time.Date(2026, time.December, 1, 12, 0, 0, 0, time.UTC),
+		UpdatedAt: time.Date(2026, time.December, 1, 12, 30, 0, 0, time.UTC),
+	}}
+	server := newListServer(t, want)
+	t.Setenv("MINION_URL", server.URL)
+
+	output, err := captureListOutput(t, []string{"--json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []domain.Intent
+	if err := json.Unmarshal([]byte(output), &got); err != nil {
+		t.Fatalf("JSON output is not an intent array: %v\n%s", err, output)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("JSON intents = %#v, want %#v", got, want)
+	}
+}
+
+func TestRunListJSONEmpty(t *testing.T) {
+	server := newListServer(t, []domain.Intent{})
+	t.Setenv("MINION_URL", server.URL)
+
+	output, err := captureListOutput(t, []string{"--json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output != "[]\n" {
+		t.Fatalf("JSON output = %q, want %q", output, "[]\n")
+	}
+}
+
+func TestRunListDefaultOutput(t *testing.T) {
+	server := newListServer(t, []domain.Intent{{
+		ID:        "in_1",
+		Objective: "Ship the change",
+		Repo:      "acme/repo",
+		Phase:     domain.IntentRunning,
+		CostUSD:   1.25,
+	}})
+	t.Setenv("MINION_URL", server.URL)
+
+	output, err := captureListOutput(t, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ID                           PHASE          COST  REPO                         OBJECTIVE\n" +
+		"in_1                         running        1.25  acme/repo                    Ship the change\n"
+	if output != want {
+		t.Fatalf("text output = %q, want %q", output, want)
+	}
+}
+
+func newListServer(t *testing.T, intents []domain.Intent) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/intents" {
+			http.Error(w, "unexpected request", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]any{"intents": intents}); err != nil {
+			t.Errorf("encode response: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func captureListOutput(t *testing.T, args []string) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	defer func() {
+		os.Stdout = old
+		_ = r.Close()
+		_ = w.Close()
+	}()
+
+	runErr := runList(args)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = old
+	output, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(output), runErr
 }
