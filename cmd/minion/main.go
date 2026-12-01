@@ -601,8 +601,10 @@ func runSubmit(args []string) error {
 }
 
 func runList(args []string) error {
-	_ = flag.NewFlagSet("list", flag.ExitOnError).Parse(args)
-	return cli.RunList(os.Stdout, cli.NewClient())
+	flags := flag.NewFlagSet("list", flag.ExitOnError)
+	jsonOutput := flags.Bool("json", false, "print intents as JSON")
+	_ = flags.Parse(args)
+	return cli.RunList(os.Stdout, cli.NewClient(), *jsonOutput)
 }
 
 func runShow(args []string) error {
