@@ -1,11 +1,17 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/west-david/minion/internal/domain"
 )
 
 // An eviction is a platform capture, not a shutdown: SIGTERM must leave the
@@ -51,6 +57,91 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestRunListOutput(t *testing.T) {
+	createdAt := time.Date(2026, time.December, 1, 10, 0, 0, 0, time.UTC)
+	intents := []domain.Intent{{
+		ID:         "in-1",
+		Objective:  "fix the lookup",
+		Repo:       "west-david/minion",
+		BaseBranch: "main",
+		Acceptance: []string{"go test ./... passes"},
+		Limits: domain.Limits{
+			MaxAgents:   8,
+			MaxDepth:    2,
+			MaxCostUSD:  25,
+			Deadline:    createdAt.Add(2 * time.Hour),
+			MaxCIRepair: 3,
+		},
+		Phase:     domain.IntentRunning,
+		CostUSD:   1.25,
+		CreatedAt: createdAt,
+		UpdatedAt: createdAt,
+	}}
+	jsonIntents, err := json.Marshal(intents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "ID                           PHASE          COST  REPO                         OBJECTIVE\n" +
+		"in-1                         running        1.25  west-david/minion            fix the lookup\n"
+
+	for _, tt := range []struct {
+		name    string
+		args    []string
+		intents []domain.Intent
+		want    string
+	}{
+		{name: "default text", intents: intents, want: text},
+		{name: "default empty text", intents: []domain.Intent{}, want: "no intents\n"},
+		{name: "json", args: []string{"--json"}, intents: intents, want: string(jsonIntents) + "\n"},
+		{name: "json empty array", args: []string{"--json"}, intents: []domain.Intent{}, want: "[]\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/intents" {
+					t.Errorf("request = %s %s, want GET /api/v1/intents", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if err := json.NewEncoder(w).Encode(map[string]any{"intents": tt.intents}); err != nil {
+					t.Errorf("encode response: %v", err)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("MINION_URL", server.URL)
+
+			got, err := captureStdout(t, func() error { return runList(tt.args) })
+			if err != nil {
+				t.Fatalf("runList: %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("output = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func captureStdout(t *testing.T, run func() error) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+
+	runErr := run()
+	os.Stdout = old
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out), runErr
 }
 
 // The actor listener is the only one an ATE egress rule may reach, so the

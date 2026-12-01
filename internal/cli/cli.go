@@ -373,11 +373,17 @@ func RunConfig(out io.Writer, c *Client, set []string) error {
 	return nil
 }
 
-// RunList prints every intent.
-func RunList(out io.Writer, c *Client) error {
+// RunList prints every intent as text or as the API's JSON array.
+func RunList(out io.Writer, c *Client, jsonOutput bool) error {
 	intents, err := c.List()
 	if err != nil {
 		return err
+	}
+	if jsonOutput {
+		if intents == nil {
+			intents = []domain.Intent{}
+		}
+		return json.NewEncoder(out).Encode(intents)
 	}
 	if len(intents) == 0 {
 		fmt.Fprintln(out, "no intents")
