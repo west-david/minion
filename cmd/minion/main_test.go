@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"syscall"
@@ -51,6 +55,67 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestRunListOutput(t *testing.T) {
+	const intentArray = `[{"id":"int-1","objective":"Add JSON output","repo":"west-david/minion","base_branch":"main","acceptance":["text stays stable"],"distill":false,"ticket":"","limits":{"max_agents":2,"max_depth":1,"max_cost_usd":5,"deadline":"2026-12-02T00:00:00Z","max_ci_repairs":3},"phase":"running","cost_usd":1.25,"reason":"","created_at":"2026-12-01T00:00:00Z","updated_at":"2026-12-01T01:02:03Z"}]`
+	textOutput := fmt.Sprintf("%-28s %-10s %8s  %-28s %s\n", "ID", "PHASE", "COST", "REPO", "OBJECTIVE") +
+		fmt.Sprintf("%-28s %-10s %8.2f  %-28s %s\n", "int-1", "running", 1.25, "west-david/minion", "Add JSON output")
+	tests := []struct {
+		name     string
+		args     []string
+		response string
+		want     string
+	}{
+		{name: "default text", response: `{"intents":` + intentArray + `}`, want: textOutput},
+		{name: "default text empty", response: `{"intents":[]}`, want: "no intents\n"},
+		{name: "json", args: []string{"--json"}, response: `{"intents":` + intentArray + `}`, want: intentArray + "\n"},
+		{name: "json empty", args: []string{"--json"}, response: `{"intents":[]}`, want: "[]\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/intents" {
+					t.Errorf("request = %s %s, want GET /api/v1/intents", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tt.response)
+			}))
+			defer server.Close()
+			t.Setenv("MINION_URL", server.URL)
+
+			got, err := captureStdout(t, func() error { return runList(tt.args) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Fatalf("output = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func captureStdout(t *testing.T, run func() error) (string, error) {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	original := os.Stdout
+	os.Stdout = writer
+	defer func() { os.Stdout = original }()
+
+	runErr := run()
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = original
+	out, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out), runErr
 }
 
 // The actor listener is the only one an ATE egress rule may reach, so the
